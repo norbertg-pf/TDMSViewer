@@ -38,7 +38,8 @@ def _git(root: str, *args: str) -> str:
     env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", LC_ALL="C")
     try:
         r = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True, timeout=_TIMEOUT_S,
-                           env=env, stdin=subprocess.DEVNULL)
+                           env=env, stdin=subprocess.DEVNULL,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))  # Windows: no console flash
     except (OSError, subprocess.SubprocessError):
         return ""
     return r.stdout.strip() if r.returncode == 0 else ""
