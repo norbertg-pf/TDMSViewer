@@ -35,6 +35,13 @@ packaging/install-ubuntu.sh
 tdmsviewer measurement.tdms
 ```
 
+The double-click runs the installed copy. Update it after new code
+(`git pull`): run `packaging/install-ubuntu.sh --no-apt` again. With
+`--link`, the double-click runs this folder: `git pull` is enough.
+Help > About and `tdmsviewer --version` show the version and build:
+`1.1.0, build 35 (a967505, 2026-11-30)` = commit count, commit, date;
+", local changes" if files differ from that commit.
+
 If Qt reports a missing `xcb` plugin, install the system libraries:
 `sudo apt-get install libxcb-cursor0 libxkbcommon-x11-0 libegl1`.
 

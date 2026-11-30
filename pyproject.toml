@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tdmsviewer"
-version = "1.0.0"
+dynamic = ["version"]  # from tdmsviewer.__version__ (one place)
 description = "Fast, read-only viewer for NI TDMS files (replaces the NI TDMS File Viewer on Ubuntu)."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -23,6 +23,9 @@ test = ["pytest>=7", "pytest-qt>=4"]
 
 [project.scripts]
 tdmsviewer = "tdmsviewer.app:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "tdmsviewer.__version__"}
 
 [tool.setuptools.packages.find]
 include = ["tdmsviewer*"]

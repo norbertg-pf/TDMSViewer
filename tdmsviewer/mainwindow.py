@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import collections
 import datetime as _dt
+import html
 import json
 import math
 import os
@@ -28,7 +29,7 @@ from pyqtgraph.Qt.QtWidgets import (
     QTableView, QTabWidget, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
-from . import __version__, theme
+from . import __version__, buildinfo, theme
 from .engine import DataEngine, ExportRequest, PlotItem, PlotRequest, StatsRequest, TableRequest, XRequest
 from .formatting import format_datetime64, format_float, format_value
 from .plotpanel import LegendEntry, PlotPanel
@@ -1447,9 +1448,11 @@ class MainWindow(QMainWindow):
         import pyqtgraph
         from pyqtgraph.Qt import VERSION_INFO
 
+        build = buildinfo.text()
         QMessageBox.about(self, "About TDMS Viewer", (
             f"<b>TDMS Viewer {__version__}</b><br>"
-            "Fast, read-only viewer for NI TDMS files.<br><br>"
+            + (f"{html.escape(build)}<br>" if build else "")
+            + "Fast, read-only viewer for NI TDMS files.<br><br>"
             f"npTDMS {nptdms.__version__}, pyqtgraph {pyqtgraph.__version__}, "
             f"{VERSION_INFO}, NumPy {np.__version__}<br>"
             "All components are free and open source."))
