@@ -8,9 +8,16 @@ import sys
 
 
 def main(argv: list[str] | None = None) -> int:
+    from . import buildinfo
+
     parser = argparse.ArgumentParser(prog="tdmsviewer", description="Fast, read-only viewer for NI TDMS files.")
     parser.add_argument("file", nargs="?", help="TDMS file to open")
+    parser.add_argument("--version", action="store_true", help="print the version and build number, then quit")
     args, qt_args = parser.parse_known_args(argv)
+    if args.version:  # before Qt starts: fast, also without a display
+        print(f"tdmsviewer {buildinfo.version_text()}")
+        return 0
+    buildinfo.capture()  # build number for the About box, read on a background thread
 
     from pyqtgraph.Qt import QT_LIB
     from pyqtgraph.Qt.QtCore import Qt

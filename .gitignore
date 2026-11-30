@@ -216,3 +216,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Build number written by packaging/install-ubuntu.sh into the installed copy only
+tdmsviewer/_build.txt
