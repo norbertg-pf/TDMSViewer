@@ -10,7 +10,7 @@ Summary
 Thread model
     - Worker thread: all npTDMS calls, loading, decimation.
     - GUI thread: try_read() for small synchronous reads. It reads only
-      finished RAM arrays or the thread-safe fast reader.
+      finished RAM arrays or page-cached bytes (fast reader, nowait).
     - Every result carries the file generation number. The GUI drops
       results of an older file.
 """
@@ -23,6 +23,7 @@ import threading
 from concurrent import futures
 import time
 import traceback
+import weakref
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -30,7 +31,9 @@ from pyqtgraph.Qt.QtCore import QObject, Signal
 
 from . import fastread
 from . import pyramid as pyr
-from .tdmsfile import KIND_BOOL, KIND_COMPLEX, KIND_INT, KIND_TIME, PLOTTABLE, ChannelInfo, TdmsSource
+from .tdmsfile import (
+    KIND_BOOL, KIND_COMPLEX, KIND_INT, KIND_TIME, PLOTTABLE, ChannelInfo, OpenCancelled, TdmsSource, reset_thread_notes,
+)
 from .xaxis import ArrayMap, LinearMap, TimeRef, is_monotonic
 
 BLOCK = 1 << 22  # samples per load step
@@ -326,7 +329,11 @@ class DataEngine(QObject):
         self._priority = list(cids)
 
     def try_read(self, gen: int, cid: int, i0: int, i1: int):
-        """Synchronous read for the GUI. Returns None if it would block."""
+        """Synchronous read for the GUI. Returns None if it would block.
+
+        Only RAM arrays and bytes in the OS page cache: the GUI thread never
+        waits for a disk or a network drive. None -> ask the worker.
+        """
         with self._sync_lock:
             if gen != self._gen or gen != self._stores_gen or not (0 <= cid < len(self._stores)):
                 return None
@@ -335,8 +342,8 @@ class DataEngine(QObject):
                 return st.ram[max(0, i0):max(0, i1)]
             if st.fast is not None:
                 try:
-                    return st.fast.read(i0, i1)
-                except Exception:
+                    return st.fast.read(i0, i1, nowait=True)
+                except Exception:  # WouldBlock (not cached) or a read error: the worker reads it
                     return None
         return None
 
@@ -443,15 +450,91 @@ class DataEngine(QObject):
                 except Exception:
                     pass
 
+    def _superseded(self, gen: int) -> bool:
+        """True if open `gen` is no longer wanted (newer open, close or quit)."""
+        return gen != self._gen or self._quit or "open" in self._slots or "close" in self._slots
+
+    def _open_progress(self, gen: int, name: str):
+        """Progress callback of TdmsSource: at most 10 signals per second; stops a superseded open.
+
+        Holds only a weak reference: an open thread that outlives the engine
+        must not delete this QObject on its own thread.
+        """
+        last = [0.0]
+        engine = weakref.ref(self)
+
+        def report(done: int, total: int, text: str) -> None:
+            eng = engine()
+            if eng is None or eng._superseded(gen):
+                raise OpenCancelled
+            now = time.perf_counter()
+            if now - last[0] >= 0.1:
+                last[0] = now
+                frac = min(0.999, done / total) if total > 0 else 0.0
+                if "segment table" in text and total > 0:
+                    text = f"{text}: {done / 1e9:.1f} of {total / 1e9:.1f} GB"
+                eng.progress.emit(gen, frac, f"Opening {name}: {text}")
+
+        return report
+
+    def _open_source(self, gen: int, path: str):
+        """TdmsSource(path) on its own thread. Returns (source, error), or None if superseded.
+
+        A read on a network drive can block for minutes. The open thread may
+        stay in such a read; the worker does not wait for it: a newer open,
+        close or quit is handled at once. The open thread closes its source
+        itself when it ends and nobody wants it.
+        """
+        box: dict = {}
+        lock = threading.Lock()
+        cv = self._cv  # the open thread holds no reference to the engine (see _open_progress)
+        report = self._open_progress(gen, os.path.basename(path))
+
+        def run() -> None:
+            src = exc = None
+            try:
+                src = TdmsSource(path, progress=report)
+            except OpenCancelled:
+                pass
+            except BaseException as e:  # reported to the GUI by the worker; the worker always gets an answer
+                exc = e
+            with lock:
+                if box.get("abandoned"):
+                    if src is not None:
+                        src.close()
+                    return
+                box["result"] = (src, exc)
+            with cv:
+                cv.notify_all()
+
+        threading.Thread(target=run, name="tdms-open", daemon=True).start()
+        with self._cv:
+            while True:
+                with lock:
+                    res = box.get("result")
+                    if res is None and self._superseded(gen):
+                        box["abandoned"] = True
+                        return None
+                if res is not None:
+                    if res[0] is None and res[1] is None:  # cancelled at the same time
+                        return None
+                    return res
+                self._cv.wait()
+
     def _do_open(self, gen: int, path: str) -> None:
         self._close_source()
         self.progress.emit(gen, 0.0, f"Opening {os.path.basename(path)} ...")
         t = time.perf_counter()
-        try:
-            src = TdmsSource(path)
-        except Exception as exc:
+        res = self._open_source(gen, path)
+        if res is None:
+            return  # a newer request is waiting; the open thread ends alone
+        src, exc = res
+        if exc is not None:
             self._stores_gen = gen
             self.openFailed.emit(gen, f"{type(exc).__name__}: {exc}")
+            return
+        if self._superseded(gen):
+            src.close()
             return
         try:
             self._setup_file(gen, src, t)
@@ -467,6 +550,7 @@ class DataEngine(QObject):
 
     def _setup_file(self, gen: int, src: TdmsSource, t: float) -> None:
         """Residency, stores and background load of a new file."""
+        reset_thread_notes()  # notes of the old file must not be reported for this one
         model = src.model
         try:
             st = os.stat(src.path)

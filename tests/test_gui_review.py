@@ -19,7 +19,7 @@ import test_gui  # noqa: E402
 
 from tdmsviewer import theme  # noqa: E402
 from tdmsviewer.plotpanel import MAX_MARKER_PLOTS, LegendEntry, PlotPanel, _line_icon  # noqa: E402
-from tdmsviewer.tables import WIDEST_FLOAT, ValuesModel, ValuesView, text_width  # noqa: E402
+from tdmsviewer.tables import COPY_MAX_CELLS, PAGE_ROWS, WIDEST_FLOAT, ValuesModel, ValuesView, text_width  # noqa: E402
 from tdmsviewer.tdmsfile import ChannelInfo  # noqa: E402
 
 T0 = np.datetime64("2026-07-28T10:05:36", "us")
@@ -69,7 +69,7 @@ def same_names_file(tmp_path):
 # -- 1: values table row limit -------------------------------------------------------------
 
 def test_values_table_rows_clamped_to_header_pixel_limit(qtbot):
-    """Above (2**31 - 1) / row height rows QHeaderView hangs: the model shows the first rows only."""
+    """One page of rows: never more than PAGE_ROWS, never more than (2**31 - 1) / row height."""
     m = ValuesModel()
     m.reader = lambda cid, a, b: np.arange(a, b, dtype=np.float64)
     v = ValuesView()
@@ -78,6 +78,7 @@ def test_values_table_rows_clamped_to_header_pixel_limit(qtbot):
     limit = v.max_rows()
     assert limit == (2**31 - 1) // v.verticalHeader().defaultSectionSize() - 1
     m.set_channels([_fake_channel(3_000_000_000)], 1000, None)
+    limit = min(limit, PAGE_ROWS)
     assert m.rowCount() == limit and m.clamped and m.total_rows == 3_000_000_000 - 1000
     v.resize(600, 400)
     v.show()
@@ -104,6 +105,47 @@ def test_values_note_when_clamped(qtbot, win):
     m.set_channels([_fake_channel(1000)], 0, None)
     win._update_values_note()
     assert win.values_note.isHidden()
+
+
+def test_huge_channel_selection_does_not_block_the_window(qtbot):
+    """A model reset costs O(rows) in QHeaderView: 82M rows blocked the window 1-5 s and used 0.7 GB."""
+    m = ValuesModel()
+    m.reader = lambda cid, a, b: np.arange(a, b, dtype=np.float64)
+    v = ValuesView()
+    qtbot.addWidget(v)
+    v.setModel(m)
+    v.resize(600, 400)
+    v.show()
+    m.set_channels([_fake_channel(1000)], 0, None)  # warm up (fonts, first paint)
+    qtbot.wait(50)
+    t = time.perf_counter()
+    for _ in range(3):
+        m.set_channels([_fake_channel(3_000_000_000), _fake_channel(576_000_000, 1, "b")], 0, None)
+        m.set_channels([], 0, None)
+    m.set_channels([_fake_channel(3_000_000_000)], 0, None)
+    dt = (time.perf_counter() - t) / 7
+    assert m.rowCount() == min(PAGE_ROWS, v.max_rows())
+    assert dt < 0.2, f"one model reset took {dt * 1e3:.0f} ms"
+    assert v.verticalHeader().count() == m.rowCount()
+
+
+def test_values_page_moves_to_cursor(qtbot, win):
+    """Cursor 1 beyond the page: the page moves there; headers keep absolute sample indexes."""
+    m = win.values_model
+    m.reader = lambda cid, a, b: np.arange(a, b, dtype=np.float64)
+    m.set_channels([_fake_channel(5_000_000)], 1000, 4_000_000)  # range 1000 .. 4_000_999
+    assert (m.start, m.rows, m.total_rows) == (1000, PAGE_ROWS, 4_000_000)
+    assert m.row_of(1000 + 5) == 5 and m.start == 1000  # inside: no move
+    row = m.row_of(3_000_000)
+    assert m.start == 3_000_000 - PAGE_ROWS // 2 and row == PAGE_ROWS // 2
+    assert m.headerData(row, Qt.Vertical) == "3000000"
+    row = m.row_of(4_000_999)  # last sample of the range: page ends there
+    assert m.start + m.rows == 4_001_000 and m.start + row == 4_000_999
+    row = m.row_of(1001)  # back to the start: page starts at the range start
+    assert m.start == 1000 and row == 1
+    assert m.row_of(999) == -1 and m.row_of(4_001_000) == -1  # outside the range
+    win._update_values_note()
+    assert "It moves to cursor 1" in win.values_note.text()
 
 
 # -- 2: numbers are never cut on the right -----------------------------------------------
@@ -143,7 +185,9 @@ def test_values_column_width_fits_widest_float(qtbot, win):
 def test_select_all_and_copy_huge_table_is_fast(qtbot, win, monkeypatch):
     m = win.values_model
     m.reader = lambda cid, a, b: np.arange(a, b, dtype=np.float64)
-    m.set_channels([_fake_channel(5_000_000, 0, "a"), _fake_channel(5_000_000, 1, "b")], 0, None)
+    # Select all = one table page (PAGE_ROWS rows); 8 columns are more cells than one copy takes.
+    m.set_channels([_fake_channel(5_000_000, k, f"c{k}") for k in range(8)], 0, None)
+    assert m.rowCount() * m.columnCount() > COPY_MAX_CELLS
     qtbot.wait(50)
     t = time.perf_counter()
     win.values_view.selectAll()
@@ -496,3 +540,23 @@ def test_export_refuses_tdms_paths(qtbot, win, gui_file, tmp_path, monkeypatch):
                         lambda *a, **k: (str(tmp_path / "plain"), ""))
     win.export_csv()
     assert requests and requests[0].path == str(tmp_path / "plain.csv")
+
+
+def test_cursor_moves_the_table_page(qtbot, win, tmp_path):
+    """A channel longer than one table page: dragging cursor 1 shows its sample in the table."""
+    path = str(tmp_path / "long.tdms")
+    n = 3 * PAGE_ROWS
+    with TdmsWriter(path) as w:
+        w.write_segment([ChannelObject("G", "ramp", np.arange(n, dtype=np.float64),
+                                       properties={"wf_increment": 1.0, "wf_start_offset": 0.0})])
+    _open(qtbot, win, path)
+    m = win.values_model
+    assert m.clamped and m.start == 0 and m.rows == PAGE_ROWS
+    win.plot.set_cursors_visible(True)
+    k = 2 * PAGE_ROWS + 1234
+    win._cursor_to_table(float(k))  # what a drag of cursor 1 to x = k does
+    assert m.start <= k < m.start + m.rows
+    assert m.headerData(k - m.start, Qt.Vertical) == str(k)
+    qtbot.waitUntil(lambda: m.data(m.index(k - m.start, 0)) is not None, timeout=5000)
+    assert m.data(m.index(k - m.start, 0)) == repr(float(k))
+    assert f"{m.start:,}" in win.values_note.text()

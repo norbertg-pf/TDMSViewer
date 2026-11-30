@@ -55,6 +55,11 @@ If Qt reports a missing `xcb` plugin, install the system libraries:
   crash), a `.tdms_index` from another run, names that are not UTF-8, EXT
   (80-bit) values and out-of-range timestamps give one clear warning each,
   never silently wrong data.
+- **Network drives and files that still sync.** The window never waits for
+  the disk. Open shows its progress; opening another file or Quit stops it
+  at once. A file that is not complete on the disk yet (for example Google
+  Drive still syncing) shows the part that is there, never zeros for the
+  missing part.
 - **Read-only.** The viewer never writes to a TDMS file.
 
 ## Functions
@@ -71,7 +76,7 @@ If Qt reports a missing `xcb` plugin, install the system libraries:
 | X-Y plot | Select a channel that is not monotonic as X (for example current) |
 | Cursors | Two cursors (C key). Readout of x, Δx, 1/Δx. Table follows cursor 1 |
 | Statistics | Tab "Statistics": N, NaN count, min, max, peak-peak, mean, std dev, RMS, cursor values, C2 − C1, for the visible range or between the cursors |
-| Values table | Lazy, up to 2^31 rows. Ctrl+C copies with full precision |
+| Values table | Lazy, one page of 262 144 rows. The page moves to cursor 1; Start index moves it too. Ctrl+C copies with full precision |
 | Properties | NI order (ASCII sort), NI_ChannelLength, NI_DataType, filter box |
 | Export | Ctrl+E: visible range as CSV (full resolution); graph image: right-click > Export |
 
@@ -93,6 +98,18 @@ Full table: `bench/bench_engine.py`.
 A file with 20 000 segments opens in 1.5 s (npTDMS parses the segment
 table in 1.4 s of it); plots and statistics stay at the same speed.
 
+Large DAQ Universal file: 18.4 GB, 288 segments of 64 MB (1 s each),
+8 channels x 288M samples, PyQt5, same machine. Before = version 1.0.0.
+
+| Operation | Before | Now |
+|---|---|---|
+| Window blocked at open and at each tree click | 1 to 4.9 s | less than 0.1 s |
+| File shown in the window | 4.6 to 5.0 s | 0.22 s |
+| Background load of all data (disk cache changes it) | 23 to 39 s | 17 to 31 s |
+| Peak RAM | 5.85 GB | 5.20 GB |
+| Open, half of the file on a slow drive (0.3 s per request) | 88 s, no progress | 76 s, with progress |
+| Open another file during that open | waits until that open ends | 0.3 s |
+
 ![File with all channels](docs/screenshot_file.png)
 ![Group, cursors and statistics](docs/screenshot_cursors_statistics.png)
 ![Time channel as X axis](docs/screenshot_time_channel_x.png)
@@ -113,7 +130,10 @@ table in 1.4 s of it); plots and statistics stay at the same speed.
 6. **Min/max pyramid.** Per 256 samples: count, min, max, mean and M2. Levels
    of 8x. A view update touches about 2 values per pixel, not all samples.
 7. **One worker thread** owns the file. The newest request wins. The window
-   never waits for the disk.
+   never waits for the disk: it reads only RAM and the OS page cache.
+8. **Open on its own thread.** A slow read cannot block the next open.
+9. **Table in pages.** Qt keeps one header item per table row, so the
+   table holds one page of rows, not the whole channel.
 
 ## Downsides and limits
 
@@ -124,10 +144,18 @@ table in 1.4 s of it); plots and statistics stay at the same speed.
 - Opening a file with very many segments is limited by npTDMS: about 65 µs
   per segment (20 000 segments: 1.4 s; with a `.tdms_index` about 0.4 s).
 - A file that is still being written is shown as it was at open. Use F5.
+- Network drive (for example a Google Drive mount): open reads the header
+  of every segment. Each segment that is not on the disk yet costs one
+  network request (a 36 GB DAQ file has about 600 segments).
+- A file that is not complete on the disk shows only the data before its
+  first missing part, also if later parts are already on the disk.
+- The values table shows one page (262 144 rows). Ctrl+A selects that page.
 - The graph shows the envelope (min/max) when zoomed out. Zoom in to see
   single samples (markers appear when points are far apart).
 - Windows has no `pread`: reads from several threads run one after the other
-  (seek + read). Reads are about 25 % slower than on Linux.
+  (seek + read). Reads are about 25 % slower than on Linux. Windows also has
+  no read that only takes cached bytes: table values of channels on disk
+  come from the worker thread (a short delay, the window does not wait).
 
 ## Develop
 

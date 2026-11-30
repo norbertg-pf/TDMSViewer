@@ -554,6 +554,8 @@ class MainWindow(QMainWindow):
                 f"{model.n_segments} segments, fast read {n_fast}/{n_ch}, opened in {model.open_ms:.0f} ms")
         if model.index_used:
             info += ", index file used"
+        if model.missing_from is not None:
+            info += f", only the first {_human_bytes(model.missing_from)} are on the disk (still syncing?)"
         self._set_status(info)
         self.file_info = info
         for w in model.warnings:
@@ -681,6 +683,8 @@ class MainWindow(QMainWindow):
             self.progress.show()
             self.progress.setValue(int(frac * 1000))
             self.progress.setToolTip(text)
+            if self.model is None:  # still opening: show what it does (a network drive can be slow)
+                self._set_status(text)
 
     def _on_message(self, gen: int, text: str) -> None:
         if gen == self.gen:
@@ -1259,26 +1263,25 @@ class MainWindow(QMainWindow):
             s, e = self.ranges[c.id]
             k = m.nearest(x, s, e)
             if k >= 0:
-                row = k - self.values_model.start
-                if row >= self.values_model.rowCount() and self.values_model.clamped:
-                    self._set_status(f"Sample {k} is after the last table row. "
-                                     "Set Start index to see it in the table.")
+                vm = self.values_model
+                first = vm.start
+                row = vm.row_of(k)  # moves the table page if k is outside it
+                if vm.start != first:
+                    self._update_values_note()
                 self.values_view.scroll_to_row(row)
             return
 
     def _update_values_note(self) -> None:
-        """Note above the table when the Qt row limit cuts the range."""
+        """Note above the table when the range has more samples than one table page."""
         m = self.values_model
         if not m.clamped:
             self.values_note.hide()
             return
-        nxt = m.start + m.rows
-        text = (f"The table shows the first {m.rows:,} of {m.total_rows:,} samples from Start index {m.start:,} "
-                f"(Qt row limit). Use Start index to page: set it to {nxt:,} for the next samples. "
-                "The graph, statistics and export use all samples.")
+        text = (f"The table shows samples {m.start:,} to {m.start + m.rows - 1:,} ({m.rows:,} rows) of "
+                f"{m.range_start:,} to {m.range_start + m.total_rows - 1:,}. It moves to cursor 1. "
+                "Use Start index to see other samples. The graph, statistics and export use all samples.")
         self.values_note.setText(text)
         self.values_note.show()
-        self._set_status(f"Table shows the first {m.rows:,} rows from Start index; use Start index to page.")
 
     # ================================================================ statistics
 

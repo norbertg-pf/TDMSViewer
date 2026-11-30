@@ -8,6 +8,12 @@ Summary
 Damaged and unusual files
     - Bytes after the last valid segment (zeros or garbage from a crashed
       writer) are ignored: npTDMS reads a size-limited view of the file.
+    - A file that is still syncing (Google Drive, rclone) can be full size
+      with holes: parts that are not on the disk yet read as zeros. If the
+      segment chain breaks inside a hole (lseek SEEK_HOLE/SEEK_DATA), the
+      file is read only up to the start of that hole, so these zeros never
+      show as data. A complete file is never cut, also if real zero data
+      is stored as holes (ZFS compression, sparse copies).
     - A .tdms_index is used only if its lead-ins and metadata are the
       same bytes as in the data file.
     - Names and strings that are not UTF-8 are decoded as Windows-1252
@@ -17,16 +23,24 @@ Damaged and unusual files
       from drain_warnings), never a silent change.
 
 Thread model
-    npTDMS objects are not thread-safe. Only the engine worker thread
-    calls TdmsSource. The GUI uses only the plain FileModel data.
+    npTDMS objects are not thread-safe. One thread opens a TdmsSource,
+    then only the engine worker thread uses it. The GUI uses only the
+    plain FileModel data.
+
+Progress and cancel
+    TdmsSource(path, progress=fn) calls fn(done_bytes, total_bytes, text)
+    for each segment and each check. fn can raise OpenCancelled to stop
+    the open (a newer file was opened).
 """
 
 from __future__ import annotations
 
+import errno
 import io
 import logging
 import os
 import struct
+import threading
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -61,11 +75,12 @@ _TOC_KNOWN = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 6) | (1 << 7)
 
 # -- decode notes -----------------------------------------------------------------
 
-class _Notes:
-    """Problems found while values are decoded (worker thread only).
+class _Notes(threading.local):
+    """Problems found while values are decoded (one set per thread).
 
     The npTDMS patches below set these flags. TdmsSource resets them when
-    it opens a file and turns them into one warning each.
+    it opens a file and turns them into one warning each. Per thread: an
+    open that was given up can still run on its own thread.
     """
 
     def __init__(self):
@@ -269,45 +284,105 @@ def _patch_nptdms() -> tuple:
 _EXT_TYPES = _patch_nptdms()
 
 
+class OpenCancelled(BaseException):
+    """The open was stopped (a newer file was opened, or the program quits).
+
+    BaseException: the "damaged file" fallbacks (except Exception) must not
+    catch it and read the file again.
+    """
+
+
+# Per-thread segment hook: fn(segment position) while this thread opens a file.
+_segment_hook = threading.local()
+
+
+def _patch_segment_hook() -> None:
+    """Call the hook of the current thread before npTDMS reads each segment's metadata."""
+    try:
+        from nptdms.reader import TdmsReader
+    except Exception:  # pragma: no cover - depends on npTDMS version
+        return
+    orig = getattr(TdmsReader, "_read_segment_metadata", None)
+    if orig is None or getattr(orig, "_tdmsviewer_hook", False):  # pragma: no cover
+        return
+
+    def _read_segment_metadata(self, file, segment_position, *args, **kwargs):
+        fn = getattr(_segment_hook, "fn", None)
+        if fn is not None:
+            fn(segment_position)
+        return orig(self, file, segment_position, *args, **kwargs)
+
+    _read_segment_metadata._tdmsviewer_hook = True
+    TdmsReader._read_segment_metadata = _read_segment_metadata
+
+
+_patch_segment_hook()
+
+
 # -- npTDMS log capture ------------------------------------------------------
 
 class _Capture(logging.Handler):
-    """Keeps npTDMS warnings: at most MAX messages, then only a count."""
+    """Keeps npTDMS warnings per thread: at most MAX messages, then only a count.
+
+    Per thread: the thread that opens a file takes the open warnings, the
+    worker takes the read warnings, and an open that was given up cannot
+    add warnings to the next file.
+    """
 
     MAX = 200
 
     def __init__(self):
         super().__init__(logging.WARNING)
-        self.records: list[str] = []
-        self.dropped = 0
+        self._store: dict[int, list] = {}  # thread id -> [messages, dropped count]
 
     def emit(self, record):
-        if len(self.records) < self.MAX:
-            self.records.append(record.getMessage())
+        st = self._store.setdefault(threading.get_ident(), [[], 0])  # emit runs in the logging thread
+        if len(st[0]) < self.MAX:
+            st[0].append(record.getMessage())
         else:
-            self.dropped += 1
+            st[1] += 1
+
+    @property
+    def records(self) -> list[str]:
+        """Stored messages of the calling thread (a copy)."""
+        st = self._store.get(threading.get_ident())
+        return list(st[0]) if st else []
+
+    @property
+    def dropped(self) -> int:
+        """Messages of the calling thread that were counted, not stored."""
+        st = self._store.get(threading.get_ident())
+        return st[1] if st else 0
 
     def clear(self) -> None:
+        """Forget the warnings of the calling thread."""
         self.acquire()
         try:
-            self.records = []
-            self.dropped = 0
+            self._store.pop(threading.get_ident(), None)
         finally:
             self.release()
 
     def take(self) -> list[str]:
-        """Unique messages (at most 20, then a count of the others); clears the store."""
+        """Unique messages of the calling thread (at most 20, then a count); clears them."""
         self.acquire()
         try:
-            records, dropped = self.records, self.dropped
-            self.records = []
-            self.dropped = 0
+            records, dropped = self._store.pop(threading.get_ident(), ([], 0))
         finally:
             self.release()
         return _dedupe(records, dropped)
 
 
 _capture = _Capture()
+
+
+def reset_thread_notes() -> None:
+    """Forget the decode notes and npTDMS warnings of the calling thread.
+
+    The worker calls it when it starts to use a new file, so that notes of
+    the old file are not reported for the new one.
+    """
+    _notes.reset()
+    _capture.clear()
 
 
 def _setup_nptdms_logging() -> None:
@@ -388,17 +463,55 @@ class _LimitedFile(io.RawIOBase):
             super().close()
 
 
-def _valid_prefix(fd: int, size: int) -> int:
-    """End offset of the valid TDMS segments at the start of a file.
+def _missing_start(fd: int, seg_start: int, brk: int, size: int) -> int | None:
+    """Start of missing bytes if the segment chain breaks inside a hole, else None.
+
+    A sync tool can make a file full size first and fill it later. The
+    parts that are not there yet are holes and read as zeros. brk is where
+    the next lead-in must be (it is not valid); seg_start is the start of
+    the last valid segment. If brk is in a hole, the data of the last
+    segment from the start of that hole is missing too, not zeros.
+    Zero bytes at the end of the block before the hole are also taken as
+    missing: a hole starts at a block border (at most one block of real
+    zeros is lost). A complete file has no broken chain, so real zero data
+    stored as holes (ZFS compression, sparse copies) is never cut.
+    """
+    seek_hole, seek_data = getattr(os, "SEEK_HOLE", None), getattr(os, "SEEK_DATA", None)
+    if seek_hole is None or seek_data is None or not 0 <= seg_start < brk < size:
+        return None
+    try:
+        h = os.lseek(fd, seg_start, seek_hole)
+        while h <= brk:
+            try:
+                d = os.lseek(fd, h, seek_data)
+            except OSError as exc:
+                if exc.errno != errno.ENXIO:  # ENXIO: no data after h
+                    return None
+                d = size
+            if d > brk:  # [h, d) is the hole that holds brk
+                if any(fastread.pread(fd, 64, h)):
+                    return None  # not zeros: not a real hole
+                k = min(h - seg_start, max(512, os.fstat(fd).st_blksize or 4096))
+                return h - k + len(fastread.pread(fd, k, h - k).rstrip(b"\0"))
+            h = os.lseek(fd, d, seek_hole)
+    except OSError:
+        return None
+    return None
+
+
+def _segment_walk(fd: int, size: int, tick=None) -> tuple[int, int]:
+    """(end of the valid TDMS segments at the start of a file, start of the last of them).
 
     Walks the 28-byte lead-ins from offset 0. Stops at a tag that is not
     'TDSm' or at a lead-in that is not possible (unknown ToC bits,
     metadata larger than the segment). A last segment with an unknown
     size (0xFFFFFFFFFFFFFFFF) or a size past the end of the file goes to
-    the end of the file.
+    the end of the file. tick(position) is called for each lead-in.
     """
-    pos = 0
+    pos = last = 0
     while pos + _LEAD_IN <= size:
+        if tick is not None:
+            tick(pos)
         lead = fastread.pread(fd, _LEAD_IN, pos)
         if len(lead) < _LEAD_IN or lead[:4] != b"TDSm":
             break
@@ -408,14 +521,19 @@ def _valid_prefix(fd: int, size: int) -> int:
         order = ">" if toc & _TOC_BIG_ENDIAN else "<"
         _ver, nxt, raw = struct.unpack_from(order + "lQQ", lead, 8)
         if nxt == _INCOMPLETE:
-            return size
+            return size, pos
         if raw > nxt:
             break
         end = pos + _LEAD_IN + nxt
         if end >= size:
-            return size
-        pos = end
-    return pos
+            return size, pos
+        last, pos = pos, end
+    return pos, last
+
+
+def _valid_prefix(fd: int, size: int, tick=None) -> int:
+    """End offset of the valid TDMS segments at the start of a file (see _segment_walk)."""
+    return _segment_walk(fd, size, tick)[0]
 
 
 def _parsed_prefix(path: str, limit: int) -> int:
@@ -554,6 +672,7 @@ class FileModel:
     index_used: bool
     open_ms: float = 0.0
     warnings: list[str] = field(default_factory=list)
+    missing_from: int | None = None  # bytes from here are not on the disk yet (file still syncing)
 
     @property
     def name(self) -> str:
@@ -661,9 +780,13 @@ def _time_reference(channels: list[ChannelInfo]) -> tuple[np.datetime64 | None, 
 # -- source ---------------------------------------------------------------------
 
 class TdmsSource:
-    """An open TDMS file. Worker-thread use only."""
+    """An open TDMS file. Worker-thread use only (see Thread model).
 
-    def __init__(self, path: str, use_fast_path: bool = True):
+    progress(done_bytes, total_bytes, text): called while the file opens;
+    it can raise OpenCancelled to stop the open.
+    """
+
+    def __init__(self, path: str, use_fast_path: bool = True, progress=None):
         self.path = os.path.abspath(path)
         self.warnings: list[str] = []
         _capture.clear()
@@ -673,18 +796,36 @@ class TdmsSource:
         self._fh = None
         self._file = None
         self._tail_note = None  # why bytes at the end were ignored (if not the default text)
+        self._missing_from = None
+        self._progress = progress
+        self._channels = []
+        try:
+            self._init(use_fast_path)
+        except BaseException:
+            _segment_hook.fn = None
+            reset_thread_notes()
+            self.close()
+            raise
+        finally:
+            self._progress = None
+
+    def _tick(self, done: int, total: int, text: str) -> None:
+        if self._progress is not None:
+            self._progress(done, total, text)
+
+    def _init(self, use_fast_path: bool) -> None:
         size = os.path.getsize(self.path)
+        self._tick(0, size, "Reading the segment table")
+        _segment_hook.fn = (lambda pos: self._tick(pos, size, "Reading the segment table")) if self._progress else None
         try:
             index_used = self._open(size)
         except Exception as exc:
-            _notes.end_parse()
-            if self._fh is not None:
-                self._fh.close()
-                self._fh = None
             better = _open_error(exc)
             if better is not None:
                 raise better from exc
             raise
+        finally:
+            _segment_hook.fn = None
         for s in _notes.same_paths()[:5]:
             self.warnings.append(f"Different objects have the same path {s} after decoding. "
                                  "Their data and properties are joined.")
@@ -714,6 +855,7 @@ class TdmsSource:
             except OSError:
                 self._fd = -1
         self.model = self._build_model(size, index_used)
+        self.model.missing_from = self._missing_from
         self.warnings.extend(_capture.take())
         self.warnings.extend(self._note_warnings())
         self.model.warnings = list(self.warnings)
@@ -768,11 +910,21 @@ class TdmsSource:
            metadata), open the segments that npTDMS can parse.
         Raises `error` (the first error) if this does not help.
         """
+        tick = (lambda pos: self._tick(pos, size, "Checking the segments")) if self._progress else None
+        cut = None
         try:
             with open(self.path, "rb", buffering=0) as fh:
-                limit = _valid_prefix(fh.fileno(), size)
+                limit, last = _segment_walk(fh.fileno(), size, tick)
+                cut = _missing_start(fh.fileno(), last, limit, size)
         except OSError:
             limit = 0
+        if cut is not None:
+            # The chain breaks in a hole: the file is not complete on this disk (sync in progress).
+            # Its missing bytes read as zeros: open the part before them, as a file that ends there.
+            self._missing_from = limit = cut
+            self._tail_note = (f"The file is not complete on this disk: {size - cut:,} of {size:,} bytes "
+                               f"(from offset {cut:,}) are missing, for example because Google Drive is "
+                               "still syncing it. Only the data before them is shown. Press F5 to reload later.")
         if 0 < limit < size and self._try_limited(limit):
             return
         if limit > 0:
@@ -825,8 +977,10 @@ class TdmsSource:
                 off = 0  # position of the segment in the index file
                 for i, seg in enumerate(segs):
                     head = seg.data_position - seg.position  # lead-in + metadata
-                    if i in picks and not _segment_matches(seg, fd, ifd, off, head, end):
-                        return False
+                    if i in picks:
+                        self._tick(seg.position, size, "Checking the index file")
+                        if not _segment_matches(seg, fd, ifd, off, head, end):
+                            return False
                     off += head
         except (OSError, struct.error, AttributeError):
             return False
@@ -912,8 +1066,13 @@ class TdmsSource:
         if self._fd < 0:
             return {}
         chans = [c for g in self._file.groups() for c in g.channels() if len(c)]
+
+        def tick(done: int, total: int) -> None:
+            self._tick(done, total, f"Checking {len(chans)} channels")
+
         try:
-            made = fastread.make_fast_readers(self._file, chans, self._fd, nptdms_read)
+            made = fastread.make_fast_readers(self._file, chans, self._fd, nptdms_read,
+                                              tick=tick if self._progress is not None else None)
         except Exception as exc:  # any doubt -> npTDMS
             _log.debug("fast path off: %s", exc)
             return {}

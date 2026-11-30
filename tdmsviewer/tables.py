@@ -5,11 +5,14 @@ Summary
     visible area. RAM and fast-path channels are read at once; other
     channels are read by the engine and filled in when ready.
 
-Row limit
-    Qt keeps the length of the vertical header in pixels as a 32-bit
-    int. Above (2**31 - 1) / row height rows (about 119M rows at 18 px)
-    the GUI thread hangs inside QHeaderView. ValuesView gives the model
-    this limit; the model shows only the first rows from Start index.
+Pages
+    QHeaderView keeps one item per row. A model reset costs about 20 ns
+    and 8 bytes per row on the GUI thread: 82M rows block the window for
+    1 to 5 s and use 0.7 GB. So the model shows one page of at most
+    PAGE_ROWS rows. The page moves to cursor 1; Start index moves it too.
+    The vertical header shows the sample index.
+    (Qt also keeps the header length in pixels as a 32-bit int: a page
+    is never longer than (2**31 - 1) / row height rows.)
 
 Numbers
     Cells elide on the left ("…708e-05"), never on the right: a cut
@@ -46,6 +49,7 @@ _LEFT = int(Qt.AlignLeft | Qt.AlignVCenter)
 _RIGHT = int(Qt.AlignRight | Qt.AlignVCenter)
 
 MAX_ROWS = 2**31 - 1
+PAGE_ROWS = 1 << 18  # rows per table page: reset ~10 ms (also while a file loads), header ~2 MB
 WINDOW_PAD = 256  # extra rows cached above and below the visible rows
 COPY_MAX_CELLS = 2_000_000
 # Widest texts of a full-precision value, per kind (for the column width).
@@ -68,17 +72,18 @@ def text_width(text: str, font=None) -> int:
 
 
 class ValuesModel(QAbstractTableModel):
-    """Channel values in columns, sample index in rows (lazy)."""
+    """Channel values in columns, sample index in rows (lazy, one page of rows)."""
 
     fetchRequested = Signal(list, int, int)  # channel ids, i0, i1 (async read needed)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.channels: list[ChannelInfo] = []
-        self.start = 0
+        self.start = 0  # sample index of row 0 (first sample of the page)
+        self.range_start = 0  # first sample of the range (Start index)
         self.stops: list[int] = []
-        self.rows = 0
-        self.total_rows = 0  # rows before the row limit
+        self.rows = 0  # rows of the page
+        self.total_rows = 0  # rows of the range
         self.row_limit = MAX_ROWS  # set by ValuesView from its row height
         self.reader = None  # callable(cid, i0, i1) -> array or None
         self._cache: dict[int, tuple[int, np.ndarray]] = {}
@@ -90,21 +95,45 @@ class ValuesModel(QAbstractTableModel):
         """True if the table shows fewer rows than the range has."""
         return self.total_rows > self.rows
 
+    @property
+    def page_rows(self) -> int:
+        return max(1, min(MAX_ROWS, PAGE_ROWS, self.row_limit))
+
     def set_channels(self, channels: list[ChannelInfo], start: int, count: int | None) -> None:
+        """Show channels from sample `start` (count None: to the end). The page starts at `start`."""
         self.beginResetModel()
         self.channels = list(channels)
-        self.start = max(0, int(start))
+        self.range_start = max(0, int(start))
         self.stops = []
         rows = 0
         for c in self.channels:
-            stop = c.length if count is None else min(c.length, self.start + count)
-            stop = max(self.start, stop)
+            stop = c.length if count is None else min(c.length, self.range_start + count)
+            stop = max(self.range_start, stop)
             self.stops.append(stop)
-            rows = max(rows, stop - self.start)
+            rows = max(rows, stop - self.range_start)
         self.total_rows = rows
-        self.rows = min(MAX_ROWS, self.row_limit, rows)
-        self._cache.clear()
+        self._page(self.range_start)
         self.endResetModel()
+
+    def _page(self, first: int) -> None:
+        """Page from sample `first` (call inside a model reset)."""
+        self.start = first
+        self.rows = min(self.page_rows, self.range_start + self.total_rows - first)
+        self._cache.clear()
+
+    def row_of(self, sample: int) -> int:
+        """Row of a sample index. Moves the page (sample in the middle) if the sample is outside."""
+        sample = int(sample)
+        if self.start <= sample < self.start + self.rows:
+            return sample - self.start
+        end = self.range_start + self.total_rows
+        if not self.range_start <= sample < end:
+            return -1
+        first = max(self.range_start, min(sample - self.page_rows // 2, end - self.page_rows))
+        self.beginResetModel()
+        self._page(first)
+        self.endResetModel()
+        return sample - first
 
     def invalidate(self) -> None:
         self._cache.clear()

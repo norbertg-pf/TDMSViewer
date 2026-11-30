@@ -14,6 +14,10 @@ Rules
       error, not a crash (SIGBUS).
     - Thread-safe: preadv does not use the shared file position.
       Windows has no preadv: seek and read run as one locked pair.
+    - read(..., nowait=True) never waits for the disk: it reads only
+      bytes in the OS page cache (Linux preadv2 RWF_NOWAIT), else it
+      raises WouldBlock. The GUI thread uses it: a network drive (for
+      example a Google Drive mount) can need seconds per read.
 
 Layout (one pass, O(segments))
     Consecutive segments with the same objects, one chunk each and a
@@ -35,6 +39,7 @@ Verification (bounded cost)
 
 from __future__ import annotations
 
+import errno
 import io
 import os
 import threading
@@ -67,6 +72,10 @@ _API_CHECK_MAX_BYTES = 4 << 20  # bytes npTDMS reads per window
 
 class FastPathError(RuntimeError):
     """The fast path cannot read this channel."""
+
+
+class WouldBlock(OSError):
+    """A nowait read needs bytes that are not in the OS page cache."""
 
 
 @dataclass(slots=True, frozen=True)
@@ -172,22 +181,26 @@ class FastChannelReader:
     def n_parts(self) -> int:
         return int(self._lay.off.size)
 
-    def read(self, start: int, stop: int) -> np.ndarray:
-        """Return values [start, stop) in native byte order."""
+    def read(self, start: int, stop: int, nowait: bool = False) -> np.ndarray:
+        """Return values [start, stop) in native byte order.
+
+        nowait: read only from the OS page cache; raise WouldBlock if a
+        byte is not there (or the OS has no such read).
+        """
         start = max(0, start)
         stop = min(self.length, stop)
         out = np.empty(max(0, stop - start), dtype=self.dtype)
         if stop > start:
-            self.read_into(out, start)
+            self.read_into(out, start, nowait)
         return out
 
-    def read_into(self, out: np.ndarray, start: int) -> np.ndarray:
-        """Fill out (1-D) with values from start."""
+    def read_into(self, out: np.ndarray, start: int, nowait: bool = False) -> np.ndarray:
+        """Fill out (1-D) with values from start (nowait: see read)."""
         stop = start + out.size
         if start < 0 or stop > self.length:
             raise IndexError("read outside the channel")
         if out.size:
-            _read_family(self._fd, self._lay.grid, [(out, self._lay)], start, stop)
+            _read_family(self._fd, self._lay.grid, [(out, self._lay)], start, stop, nowait)
         return out
 
 
@@ -248,48 +261,76 @@ else:  # pragma: no cover - Windows (tests force this path on Linux)
     _readinto_at = _seek_readinto
     pread = _seek_pread
 
+# Errors of a nowait read: data not cached, or no RWF_NOWAIT for this file
+# (FUSE, NFS, old kernel). Each means: read it on a thread that may wait.
+_NOWAIT_ERRNOS = frozenset(getattr(errno, n) for n in ("EAGAIN", "EWOULDBLOCK", "EOPNOTSUPP", "ENOTSUP",
+                                                       "EINVAL", "ENOSYS") if hasattr(errno, n))
+_RWF_NOWAIT = getattr(os, "RWF_NOWAIT", None) if hasattr(os, "preadv") else None
+
+
+def _readinto_nowait(fd: int, mv: memoryview, offset: int) -> int:
+    """Like _readinto_at, but only from the page cache; raises WouldBlock."""
+    if _RWF_NOWAIT is None:
+        raise WouldBlock("no non-blocking read on this system")
+    try:
+        return os.preadv(fd, [mv], offset, _RWF_NOWAIT)
+    except OSError as exc:
+        if exc.errno in _NOWAIT_ERRNOS:
+            raise WouldBlock(exc.errno, "data is not in the page cache") from None
+        raise
+
 
 # -- read engine ---------------------------------------------------------------------
 
-def _pread_into(fd: int, buf: np.ndarray, offset: int) -> None:
+class _ReadCtx:
+    """State of one read call: reused scratch buffer and positional read function."""
+
+    __slots__ = ("buf", "readinto")
+
+    def __init__(self, nowait: bool):
+        self.buf = None
+        self.readinto = _readinto_nowait if nowait else _readinto_at
+
+
+def _pread_into(fd: int, buf: np.ndarray, offset: int, readinto) -> None:
     mv = memoryview(buf).cast("B")
     done = 0
     size = mv.nbytes
     while done < size:
-        n = _readinto_at(fd, mv[done:], offset + done)
+        n = readinto(fd, mv[done:], offset + done)
         if n <= 0:
             raise FastPathError("File is shorter than its index (file changed on disk?)")
         done += n
 
 
-def _raw_buffer(scratch: list, nbytes: int) -> np.ndarray:
+def _raw_buffer(ctx: _ReadCtx, nbytes: int) -> np.ndarray:
     """First nbytes of the reused scratch buffer (grows when needed)."""
-    buf = scratch[0]
+    buf = ctx.buf
     if buf is None or buf.size < nbytes:
-        buf = scratch[0] = np.empty(max(nbytes, 1 << 16), dtype=np.uint8)
+        buf = ctx.buf = np.empty(max(nbytes, 1 << 16), dtype=np.uint8)
     return buf[:nbytes]
 
 
-def _raw(fd: int, scratch: list, pos: int, nbytes: int) -> np.ndarray:
+def _raw(fd: int, ctx: _ReadCtx, pos: int, nbytes: int) -> np.ndarray:
     """Read nbytes at pos into the reused scratch buffer."""
-    raw = _raw_buffer(scratch, nbytes)
-    _pread_into(fd, raw, pos)
+    raw = _raw_buffer(ctx, nbytes)
+    _pread_into(fd, raw, pos, ctx.readinto)
     return raw
 
 
-def _direct(fd: int, dst: np.ndarray, pos: int, dt: np.dtype, scratch: list) -> None:
+def _direct(fd: int, dst: np.ndarray, pos: int, dt: np.dtype, ctx: _ReadCtx) -> None:
     """Contiguous values at pos into dst (zero copy if the dtype matches)."""
     if dst.dtype == dt and dst.flags.c_contiguous:
-        _pread_into(fd, dst, pos)
+        _pread_into(fd, dst, pos, ctx.readinto)
     else:
-        dst[:] = np.ndarray(dst.size, dt, _raw(fd, scratch, pos, dst.size * dt.itemsize))
+        dst[:] = np.ndarray(dst.size, dt, _raw(fd, ctx, pos, dst.size * dt.itemsize))
 
 
-def _read_family(fd: int, grid: _Grid, members: list, start: int, stop: int) -> None:
+def _read_family(fd: int, grid: _Grid, members: list, start: int, stop: int, nowait: bool = False) -> None:
     """Values [start, stop) of each member (out, layout) into out[0:stop - start]."""
     k = int(np.searchsorted(grid.starts, start, side="right")) - 1
     tab = grid.tab
-    scratch = [None]
+    scratch = _ReadCtx(nowait)
     w = 0
     n = stop - start
     while w < n:
@@ -306,7 +347,7 @@ def _read_family(fd: int, grid: _Grid, members: list, start: int, stop: int) -> 
         k += 1
 
 
-def _read_part(fd: int, npc: int, cs: int, lo: int, hi: int, items: list, scratch: list) -> None:
+def _read_part(fd: int, npc: int, cs: int, lo: int, hi: int, items: list, scratch: _ReadCtx) -> None:
     """Values [lo, hi) of one part for each item (dst, offset, item_stride, dtype)."""
     c0 = lo // npc
     c1 = (hi - 1) // npc
@@ -344,7 +385,7 @@ def _read_part(fd: int, npc: int, cs: int, lo: int, hi: int, items: list, scratc
     _read_cluster(fd, npc, cs, lo, hi, cluster, scratch)
 
 
-def _read_cluster(fd: int, npc: int, cs: int, lo: int, hi: int, mem: list, scratch: list) -> None:
+def _read_cluster(fd: int, npc: int, cs: int, lo: int, hi: int, mem: list, scratch: _ReadCtx) -> None:
     """Pieces that are near each other: read their common byte range once."""
     base = min(it[1] for it in mem)
     rel = [(dst, off - base, ist, dt) for dst, off, ist, dt in mem]
@@ -387,18 +428,18 @@ def _read_cluster(fd: int, npc: int, cs: int, lo: int, hi: int, mem: list, scrat
         dst, r, _ist, _dt = rel[0]
         for c in range(f0, f1 + 1):
             w = c * npc - lo
-            _pread_into(fd, dst[w:w + npc], base + c * cs + r)
+            _pread_into(fd, dst[w:w + npc], base + c * cs + r, scratch.readinto)
         return
     raw = _raw_buffer(scratch, span)
     views = [(dst, np.ndarray((npc,), dt, raw, r, (ist,))) for dst, r, ist, dt in rel]
     for c in range(f0, f1 + 1):
-        _pread_into(fd, raw, base + c * cs)
+        _pread_into(fd, raw, base + c * cs, scratch.readinto)
         w = c * npc - lo
         for dst, view in views:
             dst[w:w + npc] = view
 
 
-def _read_rows(fd: int, pos: int, i0: int, i1: int, rel: list, w: int, scratch: list) -> None:
+def _read_rows(fd: int, pos: int, i0: int, i1: int, rel: list, w: int, scratch: _ReadCtx) -> None:
     """Rows [i0, i1) of one chunk at pos; each member at pos + rel + row * item_stride."""
     if all(ist == dt.itemsize for _d, _r, ist, dt in rel):
         step = i1 - i0  # contiguous pieces: blocks do not make the range shorter
@@ -821,12 +862,18 @@ def _same(ref: np.ndarray, got: np.ndarray, at: int) -> None:
         raise FastPathError(f"verification failed at value {at}")
 
 
-def _verify(reader, channel, scan: _Scan, info, fh, ref_read, api_ok: bool) -> None:
-    """Compare the reader with npTDMS at the probe points of the true layout."""
+def _verify_steps(reader, channel, scan: _Scan, info, fh, ref_read, api_ok: bool) -> list:
+    """Checks of one reader against npTDMS at the probe points of the true layout.
+
+    Returns [(file position key, check)]; each check raises on a difference.
+    The caller runs the checks of all channels in file order: on a network
+    drive one forward pass is much faster than one pass per channel.
+    """
     sel, unit, ists, sig, starts, counts = info
     if sel.size == 0:
-        return
+        return []
     path = channel.path
+    steps = []
     for p in _pick(sig):
         u, s, v0, cnt = int(unit[p]), int(ists[p]), int(starts[p]), int(counts[p])
         for si, chunk, k in scan.probes[int(sel[p])]:
@@ -834,25 +881,36 @@ def _verify(reader, channel, scan: _Scan, info, fh, ref_read, api_ok: bool) -> N
             if nv <= 0:
                 continue
             v = v0 + k * u
-            _same(_probe(fh, scan.segs[si], path, chunk, nv, s), reader.read(v, v + nv), v)
+            seg = scan.segs[si]
+
+            def check(seg=seg, chunk=chunk, nv=nv, s=s, v=v):
+                _same(_probe(fh, seg, path, chunk, nv, s), reader.read(v, v + nv), v)
+
+            steps.append(((int(seg.data_position), chunk), check))
     cost = max(int(unit[0] * ists[0]), int(unit[-1] * ists[-1]))
     if api_ok and ref_read is not None and cost <= _API_CHECK_MAX_BYTES:
         n = reader.length
         w = min(n, 256)
         for a in sorted({0, n - w}):
-            _same(np.asarray(ref_read(channel, a, w)), reader.read(a, a + w), a)
+            def check(a=a):
+                _same(np.asarray(ref_read(channel, a, w)), reader.read(a, a + w), a)
+
+            steps.append(((-1, 0) if a == 0 else (1 << 62, 0), check))
+    return steps
 
 
 def _verify_file(fd: int):
     return open(os.dup(fd), "rb", buffering=0)
 
 
-def make_fast_readers(tdms_file, channels: list, fd: int, ref_read=nptdms_read) -> list:
+def make_fast_readers(tdms_file, channels: list, fd: int, ref_read=nptdms_read, tick=None) -> list:
     """Build and verify fast readers for many channels with one layout scan.
 
     Returns one item per channel: a FastChannelReader, or the exception
     that tells why npTDMS must be used. ref_read(channel, start, count)
     gives npTDMS reference values for the end-to-end check.
+    tick(done, total) is called before each check (progress; it may raise
+    to stop).
     """
     out: list = [None] * len(channels)
     todo = []
@@ -887,10 +945,27 @@ def make_fast_readers(tdms_file, channels: list, fd: int, ref_read=nptdms_read) 
     api_ok = len(scan.segs) * len(built) <= _API_CHECK_MAX_WORK
     families: dict = {}
     with _verify_file(fd) as fh:
+        failed: dict = {}
+        steps = []
         for i, ch, reader, info in built:
             try:
-                _verify(reader, ch, scan, info, fh, ref_read, api_ok)
+                steps.extend((key, i, check) for key, check in _verify_steps(reader, ch, scan, info, fh, ref_read,
+                                                                              api_ok))
             except Exception as exc:
+                failed[i] = exc
+        steps.sort(key=lambda st: (st[0], st[1]))  # file order: one forward pass
+        for done, (_key, i, check) in enumerate(steps):
+            if i in failed:
+                continue
+            if tick is not None:
+                tick(done, len(steps))
+            try:
+                check()
+            except Exception as exc:
+                failed[i] = exc
+        for i, ch, reader, info in built:
+            exc = failed.get(i)
+            if exc is not None:
                 out[i] = exc if isinstance(exc, FastPathError) else FastPathError(f"verification error: {exc!r}")
                 continue
             reader.family = families.setdefault(id(reader._lay.grid), len(families))
@@ -911,6 +986,8 @@ def make_fast_reader(tdms_file, channel, fd: int, ref_read=None) -> FastChannelR
     scan = _scan(tdms_file)
     info = _channel_layout(scan, channel.path, dt, base)[4]
     with _verify_file(fd) as fh:
-        _verify(reader, channel, scan, info, fh, nptdms_read if ref_read is None else ref_read,
-                len(scan.segs) <= _API_CHECK_MAX_WORK)
+        for _key, check in sorted(_verify_steps(reader, channel, scan, info, fh,
+                                                nptdms_read if ref_read is None else ref_read,
+                                                len(scan.segs) <= _API_CHECK_MAX_WORK), key=lambda st: st[0]):
+            check()
     return reader
