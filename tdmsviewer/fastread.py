@@ -181,6 +181,50 @@ class FastChannelReader:
     def n_parts(self) -> int:
         return int(self._lay.off.size)
 
+    @property
+    def plain(self) -> bool:
+        """True if all values are in runs without gaps, stored little endian.
+
+        The bytes of such runs are the values: byte_runs() gives them for
+        a byte copy (the converter copies them in the kernel).
+        """
+        return all(ist == dt.itemsize and dt == dt.newbyteorder("<") for ist, dt in self._lay.forms)
+
+    def byte_runs(self, start: int, stop: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Contiguous byte runs of values [start, stop), in value order.
+
+        Returns int64 arrays (file offset, first value, value count). One
+        run per part (one per chunk in a chunked part). Raises
+        FastPathError if the reader is not plain.
+        """
+        if not self.plain:
+            raise FastPathError("values are not in plain little-endian runs")
+        start, stop = max(0, start), min(self.length, stop)
+        empty = np.empty(0, dtype=np.int64)
+        if stop <= start:
+            return empty, empty, empty
+        tab, off = self._lay.grid.tab, self._lay.off
+        isz = self.dtype.itemsize
+        k0 = int(np.searchsorted(self._lay.grid.starts, start, side="right")) - 1
+        k1 = int(np.searchsorted(self._lay.grid.starts, stop, side="left"))
+        offs, firsts, counts = [], [], []
+        for k in range(k0, k1):
+            s, cnt, npc, cs = tab[k].tolist()
+            o = int(off[k])
+            a, b = max(start, s), min(stop, s + cnt)
+            if not cs:
+                offs.append(np.array([o + (a - s) * isz], np.int64))
+                firsts.append(np.array([a], np.int64))
+                counts.append(np.array([b - a], np.int64))
+                continue
+            c = np.arange((a - s) // npc, (b - 1 - s) // npc + 1, dtype=np.int64)
+            va = np.maximum(a, s + c * npc)
+            vb = np.minimum(b, s + (c + 1) * npc)
+            offs.append(o + c * cs + (va - s - c * npc) * isz)
+            firsts.append(va)
+            counts.append(vb - va)
+        return np.concatenate(offs), np.concatenate(firsts), np.concatenate(counts)
+
     def read(self, start: int, stop: int, nowait: bool = False) -> np.ndarray:
         """Return values [start, stop) in native byte order.
 
@@ -301,6 +345,14 @@ def _pread_into(fd: int, buf: np.ndarray, offset: int, readinto) -> None:
         if n <= 0:
             raise FastPathError("File is shorter than its index (file changed on disk?)")
         done += n
+
+
+def read_exact(fd: int, buf, offset: int) -> None:
+    """Fill buf (any writable buffer) from file offset; FastPathError if the file is shorter.
+
+    Positional read (thread-safe); Windows: locked seek + read.
+    """
+    _pread_into(fd, buf, offset, _readinto_at)
 
 
 def _raw_buffer(ctx: _ReadCtx, nbytes: int) -> np.ndarray:

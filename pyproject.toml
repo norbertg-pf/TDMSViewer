@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tdmsviewer"
 dynamic = ["version"]  # from tdmsviewer.__version__ (one place)
-description = "Fast, read-only viewer for NI TDMS files (replaces the NI TDMS File Viewer on Ubuntu)."
+description = "Fast viewer for NI TDMS files (replaces the NI TDMS File Viewer on Ubuntu), with a converter to HDF5, raw binary and TDMS."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [  # tested ranges, see requirements.txt
@@ -19,7 +19,8 @@ dependencies = [  # tested ranges, see requirements.txt
 # PySide6 for the standalone viewer. PyQt5 inside DAQ Universal (one Qt per app).
 pyside6 = ["PySide6>=6.8,<7"]
 pyqt5 = ["PyQt5>=5.15"]
-test = ["pytest>=7", "pytest-qt>=4"]
+hdf5 = ["h5py>=3.12,<4"]  # HDF5 output of the converter (the other formats need no extra package)
+test = ["pytest>=7", "pytest-qt>=4", "h5py>=3.12,<4"]
 
 [project.scripts]
 tdmsviewer = "tdmsviewer.app:main"

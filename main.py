@@ -25,9 +25,10 @@ if (os.path.exists(_venv_python) and sys.prefix == sys.base_prefix
 
 sys.path.insert(0, HERE)
 
+_convert_only = "--to" in sys.argv[1:] or any(a.startswith("--to=") for a in sys.argv[1:])  # no window: no Qt
 _missing = [_pkg for _mod, _pkg in (("numpy", "numpy"), ("nptdms", "npTDMS"), ("pyqtgraph", "pyqtgraph"))
-            if importlib.util.find_spec(_mod) is None]
-if not any(importlib.util.find_spec(_qt) for _qt in ("PySide6", "PyQt6", "PyQt5", "PySide2")):
+            if importlib.util.find_spec(_mod) is None and not (_convert_only and _mod == "pyqtgraph")]
+if not _convert_only and not any(importlib.util.find_spec(_qt) for _qt in ("PySide6", "PyQt6", "PyQt5", "PySide2")):
     _missing.append("PySide6")  # any Qt binding that pyqtgraph supports works
 if _missing:
     sys.exit("Missing Python packages: " + ", ".join(_missing) + "\n"

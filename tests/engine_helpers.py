@@ -16,7 +16,7 @@ import numpy as np
 from nptdms import ChannelObject, GroupObject, RootObject, TdmsWriter
 
 SIGNALS = ("opened", "openFailed", "progress", "channelsUpdated", "plotReady",
-           "tableReady", "statsReady", "xReady", "exportDone", "message")
+           "tableReady", "statsReady", "xReady", "exportDone", "convertDone", "message")
 
 TIMEOUT_MS = 30_000
 
