@@ -77,6 +77,7 @@ jobs:
           Get-Process | Where-Object { try { $_.Path -like "$root\*" } catch { $false } } | Stop-Process -Force
 
       - name: Tests of the reader, the converter and the packaging
+        timeout-minutes: 15
         shell: pwsh
         env:
           QT_QPA_PLATFORM: offscreen
@@ -88,11 +89,12 @@ jobs:
 
       - name: All tests (information only; some older tests assume Linux)
         continue-on-error: true
+        timeout-minutes: 15  # a test that hangs must not stop the install checks below
         shell: pwsh
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          python -m pytest -q -p no:cacheprovider
+          python -m pytest -v -p no:cacheprovider --durations=10
           if ($LASTEXITCODE -ne 0) { throw "some tests failed" }
 
       - name: Install into a folder with a space and non-ASCII letters, then remove it

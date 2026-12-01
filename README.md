@@ -53,7 +53,9 @@ double-click on `.tdms` files, and the command `tdmsviewer` (also
 ([python.org](https://www.python.org/downloads/), or
 `winget install -e --id Python.Python.3.13`).
 
-Double-click `packaging\install-windows.cmd`, or in PowerShell:
+Get this folder (`git clone https://github.com/norbertg-pf/TDMSViewer`, or
+Code > Download ZIP on GitHub), then double-click
+`packaging\install-windows.cmd`, or in PowerShell:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File packaging\install-windows.ps1
@@ -66,8 +68,10 @@ powershell -ExecutionPolicy Bypass -File packaging\install-windows.ps1
 | `-Uninstall` | Remove the viewer, the Start menu entry, the `.tdms` entries and the command |
 | `-NoPath` | No `tdmsviewer` command |
 | `-Python "py -3.12"` | Use this Python |
+| `-InstallDir D:\Tools\TDMSViewer` | Install into this folder (give it to `-Uninstall` too) |
 
-The viewer goes to `%LOCALAPPDATA%\TDMSViewer` (its own Python packages).
+The viewer goes to `%LOCALAPPDATA%\TDMSViewer` (its own Python packages,
+about 760 MB). One installation per user (one Start menu entry).
 Windows keeps the program that you chose for `.tdms` files. If another
 program opens them (for example the NI viewer): right-click a `.tdms` file >
 Open with > TDMS Viewer > Always. Close the viewer before an update.
