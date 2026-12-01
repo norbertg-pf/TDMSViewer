@@ -131,7 +131,7 @@ File > Convert (Ctrl+Shift+E) writes a new file. The source file does not change
 | Format | Contents | Read with |
 |---|---|---|
 | HDF5 `.h5` | One group per TDMS group, one dataset per channel, file order. Properties are attributes with their TDMS types | MATLAB `h5read`, Python `h5py`, HDFView |
-| Raw binary `.bin` + `.json` | `.bin`: only values, each channel in one block, little endian, 64-byte aligned. `.json`: offset, dtype, count, properties, string channels | `numpy.fromfile`, MATLAB `fread` |
+| Raw binary `.bin` + `.json` | `.bin`: only values, each channel in one block, little endian, 64-byte aligned. `.json`: offset, dtype, count, properties with their TDMS types, string channels | `numpy.fromfile`, MATLAB `fread` |
 | TDMS `.tdms` | Defragmented copy: blocks of 1 Mi values per channel. Equal segments have no metadata | All TDMS tools. Opens fast, reads any range fast |
 
 Rules:
@@ -146,7 +146,8 @@ Rules:
   2^-64 s), so the absolute time axis stays correct.
 - **Never a half-written file.** The output is written as `<name>.part`,
   checked, saved to the disk (fsync) and then renamed. Cancel, an error or
-  a full disk leave no output, and an old file of the same name stays.
+  a full disk leave no output, and an old file of the same name stays (raw
+  binary: the old `.bin` and `.json` stay together, or both are replaced).
 - **Checked.** After the copy, an independent reader (h5py, npTDMS, numpy)
   reads sample windows of each channel back and compares them with the
   source. The free disk space is checked before the copy.

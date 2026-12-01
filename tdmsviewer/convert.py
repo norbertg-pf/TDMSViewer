@@ -163,6 +163,26 @@ def output_files(path: str, fmt: str) -> list[str]:
     return [path, sidecar_path(path)] if fmt == "bin" else [path]
 
 
+def _backup_path(final: str) -> str:
+    """Name of an old output file while a raw binary pair is replaced (see Converter._install)."""
+    return f"{final}.{os.getpid()}.old"
+
+
+def written_paths(path: str, fmt: str) -> list[str]:
+    """Every path that a conversion to `path` writes, renames or removes.
+
+    Outputs, their .part files, the old files of a raw binary pair during
+    the commit, and (TDMS) an old .tdms_index next to the output.
+    """
+    files = output_files(os.path.abspath(path), fmt)
+    out = files + [p + ".part" for p in files]
+    if len(files) > 1:
+        out += [_backup_path(p) for p in files]
+    if fmt == "tdms":
+        out.append(files[0] + "_index")
+    return out
+
+
 # -- value encoding ---------------------------------------------------------------
 
 def _tdms_str(s: str) -> bytes:
@@ -290,6 +310,16 @@ def _json_value(value):
         z = complex(value)
         return [_json_float(z.real), _json_float(z.imag)]
     return value if isinstance(value, str) else str(value)
+
+
+_TYPE_NAMES = {1: "int8", 2: "int16", 3: "int32", 4: "int64", 5: "uint8", 6: "uint16", 7: "uint32", 8: "uint64",
+               9: "float32", 10: "float64", 0x19: "float32", 0x1A: "float64", T_STRING: "string", T_BOOL: "bool",
+               T_TIME: "timestamp", T_C64: "complex64", T_C128: "complex128"}
+
+
+def _json_types(props: dict, codes: dict) -> dict:
+    """TDMS type name of each property, the same type that a TDMS output writes (JSON values lose it)."""
+    return {k: _TYPE_NAMES.get(_prop_payload(v, codes.get(k))[0], "string") for k, v in props.items()}
 
 
 def _dtype_code(dt: np.dtype) -> int | None:
@@ -577,15 +607,18 @@ class Converter:
         self._files = output_files(self.path, fmt)
         if fmt == "bin" and _same_file(self._files[0], self._files[1]):
             raise ConvertError("The binary file cannot have the suffix .json. Use for example .bin.")
-        for p in self._files:
-            for s in (src.path, src.path + "_index"):
-                if _same_file(p, s):
-                    raise ConvertError("The output would replace the open TDMS file (or its index). "
-                                       "Use another file name.")
-        if fmt == "hdf5":
-            _h5py()
         self._parts = [p + ".part" for p in self._files]
         self._part = self._parts[0]
+        self._backups = [_backup_path(p) for p in self._files]  # old .bin/.json during the commit
+        # No path that the conversion writes, renames or removes may be the source: also not a
+        # temporary file (a source named result.h5.part) or the old index that is removed.
+        for p in written_paths(self.path, fmt):
+            for s in (src.path, src.path + "_index"):
+                if _same_file(p, s):
+                    raise ConvertError(f"The output would replace the open TDMS file (or its index): "
+                                       f"{os.path.basename(p)}. Use another file name.")
+        if fmt == "hdf5":
+            _h5py()
         self._dir = os.path.dirname(self.path)
         self._outs: list[_Out] = []
         self._groups: list[_Group] = []
@@ -925,6 +958,7 @@ class Converter:
                     d.update(time_unit=TIME_UNITS, no_value=NO_TIME)
             d["source_range"] = [o.i0, o.i1]
             d["properties"] = {k: _json_value(v) for k, v in o.props.items()}
+            d["property_types"] = _json_types(o.props, o.codes)
             return d
 
         doc = {
@@ -932,12 +966,16 @@ class Converter:
             "version": 1,
             "about": ("Each channel is stored contiguous in data_file: 'count' values of NumPy dtype 'dtype' "
                       "from byte 'offset'. Little endian, no header. Timestamps: int64 ns since "
-                      "1970-01-01T00:00:00Z. String channels: 'values' in this file."),
+                      "1970-01-01T00:00:00Z. String channels: 'values' in this file. 'property_types' gives "
+                      "the TDMS type of each property (int8 ... uint64, float32, float64, string, bool, "
+                      "timestamp); timestamp properties are UTC ISO 8601 texts."),
             "data_file": os.path.basename(self._files[0]),
             "source": {"file": os.path.basename(self.src.path), "converter": f"TDMS Viewer {__version__}",
                        "converted": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")},
             "properties": {k: _json_value(v) for k, v in self._root[0].items()},
+            "property_types": _json_types(*self._root),
             "groups": [{"name": g.name, "properties": {k: _json_value(v) for k, v in g.props.items()},
+                        "property_types": _json_types(g.props, g.codes),
                         "channels": [chan(o) for o in g.outs]} for g in self._groups],
         }
         text = json.dumps(doc, ensure_ascii=False, indent=1, allow_nan=False).encode("utf-8")
@@ -1216,12 +1254,7 @@ class Converter:
                 if err is not None:
                     raise err
                 return
-            if len(self._files) > 1:
-                # Remove the old .json first: a new .bin must never pair with an old .json. If the
-                # old file cannot be removed (open in another program), nothing is changed.
-                _remove(self._files[1])
-            for part, final in zip(self._parts, self._files):
-                os.replace(part, final)
+            self._install()
             self._done = True
         if self.fmt == "tdms" and os.path.exists(self.path + "_index"):
             # An old index next to the new file gives wrong data in other TDMS readers.
@@ -1234,6 +1267,47 @@ class Converter:
                                   "Remove it: other TDMS readers would use it.")
         if self.sync:
             _fsync_dir(self._dir)
+
+    def _install(self) -> None:
+        """Rename the parts to their final names: all files or none.
+
+        One file (HDF5, TDMS): os.replace is atomic. Raw binary (.bin + .json):
+        the old files move aside first; on any error the new files go back to
+        .part and the old files come back, so the old pair stays complete.
+        """
+        if len(self._files) == 1:
+            os.replace(self._parts[0], self._files[0])
+            return
+        moved, placed = [], []
+        try:
+            for final, backup in zip(self._files, self._backups):
+                if os.path.lexists(final):
+                    os.replace(final, backup)
+                    moved.append((final, backup))
+            for part, final in zip(self._parts, self._files):
+                os.replace(part, final)
+                placed.append((part, final))
+        except BaseException as exc:
+            for part, final in reversed(placed):
+                try:
+                    os.replace(final, part)  # the cleanup removes it
+                except OSError:
+                    _remove(final)
+            kept = []
+            for final, backup in reversed(moved):
+                try:
+                    os.replace(backup, final)
+                except OSError:
+                    kept.append(backup)
+            if kept:
+                raise ConvertError(f"The output files cannot be renamed ({exc}), and the old files cannot be put "
+                                   f"back. They are kept as: {', '.join(kept)}") from exc
+            raise
+        for _final, backup in moved:
+            try:
+                os.remove(backup)
+            except OSError as exc:
+                self.notes.append(f"The old file {backup} cannot be removed ({exc}). Remove it.")
 
     def _cleanup(self) -> None:
         """End of run(): remove partial output (unless the commit job owns it)."""
@@ -1293,14 +1367,32 @@ def cli(args) -> int:
         if not os.path.isdir(out_dir):
             print(f"tdmsviewer: -o must be an existing folder for {len(files)} files: {out_dir}", file=sys.stderr)
             return 2
-    tty = sys.stderr is not None and sys.stderr.isatty()  # None: started without a console (Windows)
-    rc = 0
+    plan = []
     for path in files:
         if out_dir is not None:
             out = os.path.join(out_dir, os.path.basename(default_output(path, args.to)))
         else:
             out = args.output or default_output(path, args.to)
-        exists = [p for p in output_files(os.path.abspath(out), args.to) if os.path.exists(p)]
+        plan.append((path, os.path.abspath(out)))
+    # Each input needs its own output: refuse a collision before anything is written
+    # (dir1/run.tdms and dir2/run.tdms into one folder, or an output that is an input).
+    key = lambda p: os.path.normcase(os.path.abspath(p))  # noqa: E731
+    inputs = {key(p): p for p, _out in plan}
+    taken: dict = {}
+    for path, out in plan:
+        for p in output_files(out, args.to):
+            if key(p) in taken:
+                print(f"tdmsviewer: {taken[key(p)]} and {path} give the same output file {p}. Convert them in "
+                      "separate runs or into different folders.", file=sys.stderr)
+                return 2
+            if key(p) in inputs:
+                print(f"tdmsviewer: the output {p} of {path} is an input file. Use another output.", file=sys.stderr)
+                return 2
+            taken[key(p)] = path
+    tty = sys.stderr is not None and sys.stderr.isatty()  # None: started without a console (Windows)
+    rc = 0
+    for path, out in plan:
+        exists = [p for p in output_files(out, args.to) if os.path.exists(p)]
         if exists and not args.force:
             print(f"{path}: {exists[0]} exists. Use --force to replace it.", file=sys.stderr)
             rc = 1
