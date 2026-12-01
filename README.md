@@ -316,6 +316,11 @@ QT_QPA_PLATFORM=offscreen PYQTGRAPH_QT_LIB=PyQt5 python3 -m pytest   # the DAQ U
 python3 -m tdmsviewer file.tdms
 ```
 
+Windows CI (`.github/workflows/windows.yml`, every pull request): installs
+with `install-windows.ps1` as a user does, uses the installed viewer
+(command, conversion, window), runs the tests on Windows, then updates and
+uninstalls.
+
 Dependencies: NumPy (BSD), npTDMS (LGPL-3.0), pyqtgraph (MIT), and one Qt
 binding: PySide6 (LGPL-3.0) or PyQt5 (GPL-3.0). h5py (BSD) only for HDF5
 output (`pip install -e ".[hdf5]"`). The test suite passes with the oldest and the newest

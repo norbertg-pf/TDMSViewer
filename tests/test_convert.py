@@ -517,7 +517,7 @@ def test_check_finds_a_wrong_byte(fmt, big_source, tmp_path, monkeypatch):
     def bad_copy(self):
         yield from orig(self)
         o = self._outs[0]
-        os.pwrite(self._out.fd, b"\x5a" * 8, o.dsts[0] + 8)
+        cv._pwrite(self._out.fd, b"\x5a" * 8, o.dsts[0] + 8)  # os.pwrite does not exist on Windows
 
     monkeypatch.setattr(cv.Converter, "_copy", bad_copy)
     with pytest.raises(cv.ConvertError, match="Check failed"):
@@ -714,16 +714,17 @@ def test_engine_convert_cancel_and_new_file(engine_driver, scenario, tmp_path, m
     ok, msg, notes = drv.wait("convertDone", lambda g, s, r: g == gen and s == seq)[2]
     assert ok and msg.startswith("Converted 3 channels") and out.exists()
     assert drv.rec.find("progress", lambda g, f, t: g == gen and f == 1.0 and t == msg)
-    # Cancel while the worker is inside the copy (a gate holds it there: no timing race).
+    # Cancel while the worker is inside the conversion (a gate holds it at the copy: no timing
+    # race; the same point on all systems, also where there is no kernel copy).
     entered, gate = threading.Event(), threading.Event()
-    orig = cv._Output.copy
+    orig = cv.Converter._copy
 
-    def held_copy(self, *a):
+    def held_copy(self):
         entered.set()
         gate.wait(10)
-        return orig(self, *a)
+        yield from orig(self)
 
-    monkeypatch.setattr(cv._Output, "copy", held_copy)
+    monkeypatch.setattr(cv.Converter, "_copy", held_copy)
     out2 = tmp_path / "e2.tdms"
     seq2 = drv.seq()
     drv.eng.request_convert(ConvertRequest(seq2, str(out2), "tdms", ranges=None))

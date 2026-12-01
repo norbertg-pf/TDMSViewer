@@ -26,6 +26,10 @@
 .PARAMETER Python
     Python to use: a path to python.exe, or a command such as "py -3.12".
 
+.PARAMETER InstallDir
+    Folder of the installed viewer (default: %LOCALAPPDATA%\TDMSViewer). Give the same
+    folder to -Uninstall.
+
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File packaging\install-windows.ps1
 
@@ -37,14 +41,15 @@ param(
     [switch]$Link,
     [switch]$Uninstall,
     [switch]$NoPath,
-    [string]$Python = ""
+    [string]$Python = "",
+    [string]$InstallDir = ""
 )
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version 2.0
 
 $Src = Split-Path -Parent $PSScriptRoot  # the TDMSViewer folder (this script is in packaging\)
-$Root = Join-Path $env:LOCALAPPDATA "TDMSViewer"
+if ($InstallDir) { $Root = [IO.Path]::GetFullPath($InstallDir) } else { $Root = Join-Path $env:LOCALAPPDATA "TDMSViewer" }
 $Venv = Join-Path $Root "venv"
 $Bin = Join-Path $Root "bin"
 $VenvPython = Join-Path $Venv "Scripts\python.exe"

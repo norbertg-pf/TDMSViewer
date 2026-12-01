@@ -95,6 +95,20 @@ jobs:
           python -m pytest -q -p no:cacheprovider
           if ($LASTEXITCODE -ne 0) { throw "some tests failed" }
 
+      - name: Install into a folder with a space and non-ASCII letters, then remove it
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "J$([char]0x00FC)rgen M$([char]0x00FC)ller\TDMS Viewer"
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging\install-windows.ps1 -Python python -InstallDir $dir -NoPath
+          if ($LASTEXITCODE -ne 0) { throw "install into '$dir' failed (exit code $LASTEXITCODE)" }
+          & (Join-Path $dir "bin\tdmsviewer.cmd") --to tdms ci.tdms -o (Join-Path $env:RUNNER_TEMP "spaced.tdms")
+          if ($LASTEXITCODE -ne 0) { throw "command in '$dir' failed" }
+          $open = (Get-ItemProperty "HKCU:\Software\Classes\TDMSViewer.tdms\shell\open\command").'(default)'
+          if ($open -ne "`"$dir\venv\Scripts\tdmsviewer-gui.exe`" `"%1`"") { throw "open command: $open" }
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging\install-windows.ps1 -Uninstall -InstallDir $dir
+          if ($LASTEXITCODE -ne 0) { throw "uninstall from '$dir' failed" }
+          if (Test-Path -LiteralPath $dir) { throw "'$dir' not removed" }
+
       - name: Update, link install, uninstall
         shell: pwsh
         run: |
