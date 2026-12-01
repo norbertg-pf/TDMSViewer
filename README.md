@@ -45,6 +45,37 @@ Help > About and `tdmsviewer --version` show the version and build:
 If Qt reports a missing `xcb` plugin, install the system libraries:
 `sudo apt-get install libxcb-cursor0 libxkbcommon-x11-0 libegl1`.
 
+### Install on Windows
+
+For your user, no administrator rights: Start menu entry "TDMS Viewer",
+double-click on `.tdms` files, and the command `tdmsviewer` (also
+`tdmsviewer --to hdf5 file.tdms`). It needs Python 3.10 or later
+([python.org](https://www.python.org/downloads/), or
+`winget install -e --id Python.Python.3.13`).
+
+Get this folder (`git clone https://github.com/norbertg-pf/TDMSViewer`, or
+Code > Download ZIP on GitHub), then double-click
+`packaging\install-windows.cmd`, or in PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\install-windows.ps1
+```
+
+| Option | Use |
+|---|---|
+| (none) | Install, or update after `git pull` (run it again) |
+| `-Link` | The viewer runs this folder: `git pull` is enough |
+| `-Uninstall` | Remove the viewer, the Start menu entry, the `.tdms` entries and the command |
+| `-NoPath` | No `tdmsviewer` command |
+| `-Python "py -3.12"` | Use this Python |
+| `-InstallDir D:\Tools\TDMSViewer` | Install into this folder (give it to `-Uninstall` too) |
+
+The viewer goes to `%LOCALAPPDATA%\TDMSViewer` (its own Python packages,
+about 760 MB). One installation per user (one Start menu entry).
+Windows keeps the program that you chose for `.tdms` files. If another
+program opens them (for example the NI viewer): right-click a `.tdms` file >
+Open with > TDMS Viewer > Always. Close the viewer before an update.
+
 ## Main points
 
 - **Same layout as NI.** File path, "File contents" tree, property table,
@@ -289,6 +320,11 @@ QT_QPA_PLATFORM=offscreen python3 -m pytest
 QT_QPA_PLATFORM=offscreen PYQTGRAPH_QT_LIB=PyQt5 python3 -m pytest   # the DAQ Universal binding
 python3 -m tdmsviewer file.tdms
 ```
+
+Windows CI (`.github/workflows/windows.yml`, every pull request): installs
+with `install-windows.ps1` as a user does, uses the installed viewer
+(command, conversion, window), runs the tests on Windows, then updates and
+uninstalls.
 
 Dependencies: NumPy (BSD), npTDMS (LGPL-3.0), pyqtgraph (MIT), and one Qt
 binding: PySide6 (LGPL-3.0) or PyQt5 (GPL-3.0). h5py (BSD) only for HDF5

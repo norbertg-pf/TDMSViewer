@@ -32,7 +32,7 @@ class Opened:
     def __init__(self, path):
         self.path = os.fspath(path)
         self.tdms = TdmsFile.open(self.path)
-        self.fd = os.open(self.path, os.O_RDONLY)
+        self.fd = os.open(self.path, os.O_RDONLY | getattr(os, "O_BINARY", 0))  # Windows: no text mode
         self.ref = tb.nptdms_full(self.path)
 
     def channel(self, path):

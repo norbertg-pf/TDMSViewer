@@ -500,7 +500,23 @@ def test_data_chunks_rebuild_channels(name, scenario, open_source):
 # -- open / close -------------------------------------------------------------------------------
 
 def _fds_on(path) -> int:
-    """Number of open file descriptors of this process on `path` (or its index)."""
+    """Number of open file descriptors of this process on `path` (or its index).
+
+    Linux: counted in /proc. Windows: 1 per file that cannot be renamed
+    (Windows does not rename a file that is open), else 0.
+    """
+    if not os.path.isdir("/proc/self/fd"):
+        if os.name != "nt":
+            pytest.skip("needs /proc (Linux) or Windows")
+        n = 0
+        for p in (str(path), str(path) + "_index"):
+            if os.path.exists(p):
+                try:
+                    os.rename(p, p + ".probe")
+                    os.rename(p + ".probe", p)
+                except PermissionError:
+                    n += 1
+        return n
     targets = {os.path.realpath(path), os.path.realpath(str(path) + "_index")}
     n = 0
     for fd in os.listdir("/proc/self/fd"):

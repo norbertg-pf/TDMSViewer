@@ -1,0 +1,137 @@
+# Windows: install with the user installer as a user does, use the installed viewer,
+# run the tests on Windows (seek + read, no copy_file_range, NTFS), update, uninstall.
+name: Windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # the build number is the commit count
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install (packaging\install-windows.ps1, Windows PowerShell 5.1)
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging\install-windows.ps1 -Python python
+          if ($LASTEXITCODE -ne 0) { throw "installer failed (exit code $LASTEXITCODE)" }
+
+      - name: Check the installation
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:LOCALAPPDATA "TDMSViewer"
+          $lnkPath = Join-Path ([Environment]::GetFolderPath("Programs")) "TDMS Viewer.lnk"
+          foreach ($p in "$root\venv\Scripts\tdmsviewer-gui.exe", "$root\venv\Scripts\tdmsviewer.exe",
+                         "$root\tdmsviewer.ico", "$root\bin\tdmsviewer.cmd", $lnkPath) {
+            if (-not (Test-Path -LiteralPath $p)) { throw "missing: $p" }
+          }
+          $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut($lnkPath)
+          if ($lnk.TargetPath -ne "$root\venv\Scripts\tdmsviewer-gui.exe") { throw "shortcut target: $($lnk.TargetPath)" }
+          $open = (Get-ItemProperty "HKCU:\Software\Classes\TDMSViewer.tdms\shell\open\command").'(default)'
+          if ($open -ne "`"$root\venv\Scripts\tdmsviewer-gui.exe`" `"%1`"") { throw "open command: $open" }
+          $owp = Get-ItemProperty "HKCU:\Software\Classes\.tdms\OpenWithProgids"
+          if ($null -eq $owp.'TDMSViewer.tdms') { throw "not in Open with for .tdms" }
+          $userPath = (Get-ItemProperty "HKCU:\Environment").Path
+          if (-not ($userPath -split ";" | Where-Object { $_ -eq "$root\bin" })) { throw "not on the user PATH: $userPath" }
+          & "$root\bin\tdmsviewer.cmd" --version
+          if ($LASTEXITCODE -ne 0) { throw "tdmsviewer --version failed" }
+
+      - name: Convert with the installed command, start the window
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:LOCALAPPDATA "TDMSViewer"
+          @'
+          import numpy as np
+          from nptdms import ChannelObject, TdmsWriter
+          with TdmsWriter("ci.tdms") as w:
+              w.write_segment([ChannelObject("G", "c", np.sin(np.arange(100000) / 50.0), {"wf_increment": 0.001})])
+          '@ | Set-Content -Encoding ascii make_ci.py
+          & "$root\venv\Scripts\python.exe" make_ci.py
+          if ($LASTEXITCODE -ne 0) { throw "test file not written" }
+          foreach ($fmt in "hdf5", "bin", "tdms") {
+            & "$root\bin\tdmsviewer.cmd" --to $fmt ci.tdms --force
+            if ($LASTEXITCODE -ne 0) { throw "conversion to $fmt failed" }
+          }
+          foreach ($f in "ci.h5", "ci.bin", "ci.json", "ci_converted.tdms") { if (-not (Test-Path $f)) { throw "missing $f" } }
+          if (Get-ChildItem -Filter *.part) { throw ".part file left" }
+          # The window starts without a console (as from the Start menu or a double-click).
+          $p = Start-Process "$root\venv\Scripts\tdmsviewer-gui.exe" -ArgumentList "ci.tdms" -PassThru
+          Start-Sleep -Seconds 20
+          if ($p.HasExited) { throw "the viewer ended at once (exit code $($p.ExitCode))" }
+          Stop-Process -Id $p.Id -Force
+          Start-Sleep -Seconds 2
+          Get-Process | Where-Object { try { $_.Path -like "$root\*" } catch { $false } } | Stop-Process -Force
+
+      - name: Tests of the reader, the converter and the packaging
+        timeout-minutes: 15
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -m pip install --disable-pip-version-check -q -e ".[pyside6,hdf5,test]"
+          if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
+          python -m pytest -q -p no:cacheprovider tests/test_convert.py tests/test_packaging.py tests/test_fastread.py tests/test_tdmsfile.py
+          if ($LASTEXITCODE -ne 0) { throw "tests failed" }
+
+      - name: All tests (information only; some older tests assume Linux)
+        continue-on-error: true
+        timeout-minutes: 15  # a test that hangs must not stop the install checks below
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -m pytest -v -p no:cacheprovider --durations=10
+          if ($LASTEXITCODE -ne 0) { throw "some tests failed" }
+
+      - name: Install into a folder with a space and non-ASCII letters, then remove it
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "J$([char]0x00FC)rgen M$([char]0x00FC)ller\TDMS Viewer"
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging\install-windows.ps1 -Python python -InstallDir $dir -NoPath
+          if ($LASTEXITCODE -ne 0) { throw "install into '$dir' failed (exit code $LASTEXITCODE)" }
+          & (Join-Path $dir "bin\tdmsviewer.cmd") --to tdms ci.tdms -o (Join-Path $env:RUNNER_TEMP "spaced.tdms")
+          if ($LASTEXITCODE -ne 0) { throw "command in '$dir' failed" }
+          $open = (Get-ItemProperty "HKCU:\Software\Classes\TDMSViewer.tdms\shell\open\command").'(default)'
+          if ($open -ne "`"$dir\venv\Scripts\tdmsviewer-gui.exe`" `"%1`"") { throw "open command: $open" }
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging\install-windows.ps1 -Uninstall -InstallDir $dir
+          if ($LASTEXITCODE -ne 0) { throw "uninstall from '$dir' failed" }
+          if (Test-Path -LiteralPath $dir) { throw "'$dir' not removed" }
+
+      - name: Update, link install, uninstall
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:LOCALAPPDATA "TDMSViewer"
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging\install-windows.ps1 -NoPath
+          if ($LASTEXITCODE -ne 0) { throw "update failed (exit code $LASTEXITCODE)" }
+          if ((Get-ItemProperty "HKCU:\Environment").Path -split ";" | Where-Object { $_ -eq "$root\bin" }) {
+            throw "-NoPath left the command on the PATH"
+          }
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging\install-windows.ps1 -Link
+          if (-not ((Get-ItemProperty "HKCU:\Environment").Path -split ";" | Where-Object { $_ -eq "$root\bin" })) {
+            throw "the command is not on the PATH again"
+          }
+          if ($LASTEXITCODE -ne 0) { throw "link install failed (exit code $LASTEXITCODE)" }
+          & "$root\bin\tdmsviewer.cmd" --version
+          if ($LASTEXITCODE -ne 0) { throw "tdmsviewer --version failed after -Link" }
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging\install-windows.ps1 -Uninstall
+          if ($LASTEXITCODE -ne 0) { throw "uninstall failed (exit code $LASTEXITCODE)" }
+          if (Test-Path $root) { throw "install folder not removed" }
+          if (Test-Path "HKCU:\Software\Classes\TDMSViewer.tdms") { throw "file type not removed" }
+          if (Test-Path "HKCU:\Software\Classes\Applications\tdmsviewer-gui.exe") { throw "application entry not removed" }
+          if ((Get-ItemProperty "HKCU:\Environment").Path -like "*TDMSViewer*") { throw "PATH not cleaned" }
+          if (Test-Path (Join-Path ([Environment]::GetFolderPath("Programs")) "TDMS Viewer.lnk")) { throw "shortcut not removed" }
+          Write-Host "Install, update, link and uninstall: OK"
