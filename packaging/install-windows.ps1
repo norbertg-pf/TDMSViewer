@@ -263,11 +263,14 @@ if (-not $default) { Set-ClassValue ".tdms" "" $ProgId }
 New-Item -ItemType Directory -Force -Path $Bin | Out-Null
 Set-Content -LiteralPath (Join-Path $Bin "tdmsviewer.cmd") -Encoding Ascii -Value @(
     "@echo off", "`"%~dp0..\venv\Scripts\tdmsviewer.exe`" %*")
-if (-not $NoPath) {
-    $old = Get-UserPath
-    if (-not ($old -split ";" | Where-Object { $_.TrimEnd("\") -eq $Bin })) {
-        Set-UserPath ((@($old -split ";" | Where-Object { $_ }) + $Bin) -join ";")
-    }
+$old = Get-UserPath
+$entries = @($old -split ";" | Where-Object { $_ })
+$onPath = @($entries | Where-Object { $_.TrimEnd("\") -eq $Bin }).Count -gt 0
+if ($NoPath -and $onPath) {
+    # -NoPath after an install with the command: remove the command from the PATH.
+    Set-UserPath (@($entries | Where-Object { $_.TrimEnd("\") -ne $Bin }) -join ";")
+} elseif (-not $NoPath -and -not $onPath) {
+    Set-UserPath (($entries + $Bin) -join ";")
 }
 Send-Notifications
 

@@ -115,9 +115,15 @@ jobs:
         shell: pwsh
         run: |
           $root = Join-Path $env:LOCALAPPDATA "TDMSViewer"
-          powershell -NoProfile -ExecutionPolicy Bypass -File packaging\install-windows.ps1
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging\install-windows.ps1 -NoPath
           if ($LASTEXITCODE -ne 0) { throw "update failed (exit code $LASTEXITCODE)" }
+          if ((Get-ItemProperty "HKCU:\Environment").Path -split ";" | Where-Object { $_ -eq "$root\bin" }) {
+            throw "-NoPath left the command on the PATH"
+          }
           powershell -NoProfile -ExecutionPolicy Bypass -File packaging\install-windows.ps1 -Link
+          if (-not ((Get-ItemProperty "HKCU:\Environment").Path -split ";" | Where-Object { $_ -eq "$root\bin" })) {
+            throw "the command is not on the PATH again"
+          }
           if ($LASTEXITCODE -ne 0) { throw "link install failed (exit code $LASTEXITCODE)" }
           & "$root\bin\tdmsviewer.cmd" --version
           if ($LASTEXITCODE -ne 0) { throw "tdmsviewer --version failed after -Link" }
