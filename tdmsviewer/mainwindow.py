@@ -24,13 +24,16 @@ import numpy as np
 from pyqtgraph.Qt.QtCore import QSettings, Qt, QTimer
 from pyqtgraph.Qt.QtGui import QAction, QKeySequence
 from pyqtgraph.Qt.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QHBoxLayout,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton, QSplitter,
     QTableView, QTabWidget, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from . import __version__, buildinfo, theme
-from .engine import DataEngine, ExportRequest, PlotItem, PlotRequest, StatsRequest, TableRequest, XRequest
+from .convertdialog import ConvertDialog
+from .engine import (
+    ConvertRequest, DataEngine, ExportRequest, PlotItem, PlotRequest, StatsRequest, TableRequest, XRequest, inner_range,
+)
 from .formatting import format_datetime64, format_float, format_value
 from .plotpanel import LegendEntry, PlotPanel
 from .tables import (
@@ -90,6 +93,15 @@ def _iso_utc(t_ref) -> str:
     return d.strftime("%Y-%m-%dT%H:%M:%S") + f".{us:06d}" + (f"{rem:03d}" if rem else "") + "Z"
 
 
+def _h5py_text() -> str:
+    """h5py version for the About box, or a note that it is not installed (then no HDF5 output)."""
+    try:
+        import h5py
+    except ImportError:
+        return "h5py not installed (no HDF5 output), "
+    return f"h5py {h5py.__version__}, "
+
+
 class MainWindow(QMainWindow):
     """TDMS viewer main window."""
 
@@ -112,6 +124,9 @@ class MainWindow(QMainWindow):
         self._stats_seq = 0
         self._x_seq = 0
         self._export_seq = 0
+        self._convert_seq = 0
+        self._converting = False
+        self._convert_notes: list[str] = []  # notes of the GUI side for the running conversion
         self._copy_job = None
         self._xy_key = None
         self._incomplete = False
@@ -337,9 +352,16 @@ class MainWindow(QMainWindow):
         self.warn_btn.clicked.connect(self._show_warnings)
         self.warn_btn.hide()
         self.hover_label = QLabel("")
+        self.cancel_btn = QToolButton()
+        self.cancel_btn.setText("✕")
+        self.cancel_btn.setToolTip("Cancel the conversion (no file is written)")
+        self.cancel_btn.setAutoRaise(True)
+        self.cancel_btn.clicked.connect(self.cancel_conversion)
+        self.cancel_btn.hide()
         sb.addWidget(self.status_label, 1)
         sb.addPermanentWidget(self.warn_btn)
         sb.addPermanentWidget(self.progress)
+        sb.addPermanentWidget(self.cancel_btn)
         sb.addPermanentWidget(self.hover_label)
         self.warnings: list[str] = []
 
@@ -360,6 +382,10 @@ class MainWindow(QMainWindow):
         self.act_reload = m.addAction("&Reload", self.reload, QKeySequence("F5"))
         m.addSeparator()
         self.act_export = m.addAction("&Export visible range as CSV...", self.export_csv, QKeySequence("Ctrl+E"))
+        self.act_convert = m.addAction("Con&vert to HDF5, binary or TDMS...", self.convert_file,
+                                       QKeySequence("Ctrl+Shift+E"))
+        self.act_cancel_convert = m.addAction("Cancel conversion", self.cancel_conversion)
+        self.act_cancel_convert.setEnabled(False)
         m.addSeparator()
         m.addAction("&Close file", self.close_file, QKeySequence.Close)
         m.addAction("&Quit", self.close, QKeySequence.Quit)
@@ -391,6 +417,7 @@ class MainWindow(QMainWindow):
         e.statsReady.connect(self._on_stats_ready)
         e.xReady.connect(self._on_x_ready)
         e.exportDone.connect(self._on_export_done)
+        e.convertDone.connect(self._on_convert_done)
         e.message.connect(self._on_message)
 
     # ================================================================ settings
@@ -414,6 +441,9 @@ class MainWindow(QMainWindow):
         self.samples_spin.setEnabled(not self.all_check.isChecked())
 
     def closeEvent(self, ev) -> None:
+        if not self._conversion_stop_ok("Quitting"):
+            ev.ignore()
+            return
         s = self.settings
         s.setValue("geometry", self.saveGeometry())
         s.setValue("split/main", self.main_split.saveState())
@@ -484,6 +514,8 @@ class MainWindow(QMainWindow):
         if not os.path.isfile(path):
             QMessageBox.warning(self, "Open file", f"File not found:\n{path}")
             return
+        if not self._conversion_stop_ok("Opening a file"):
+            return
         self.settings.setValue("last_dir", os.path.dirname(path))
         self.path_edit.setText(path)
         self.path_edit.setToolTip(path)
@@ -506,6 +538,8 @@ class MainWindow(QMainWindow):
         self.open_file(path, restore)
 
     def close_file(self) -> None:
+        if not self._conversion_stop_ok("Closing the file"):
+            return
         self._clear_view()
         self.engine.close_file()
         self.gen = self.engine.generation
@@ -514,6 +548,9 @@ class MainWindow(QMainWindow):
         self._set_status("No file open.")
 
     def _clear_view(self) -> None:
+        if self._converting:
+            self._set_converting(False)
+            self._convert_notes = []
         self._copy_job = None
         self._restore = None
         self.x_combo.clear()
@@ -684,7 +721,7 @@ class MainWindow(QMainWindow):
             self.progress.show()
             self.progress.setValue(int(frac * 1000))
             self.progress.setToolTip(text)
-            if self.model is None:  # still opening: show what it does (a network drive can be slow)
+            if self.model is None or self._converting:  # opening (a network drive can be slow) or converting
                 self._set_status(text)
 
     def _on_message(self, gen: int, text: str) -> None:
@@ -898,19 +935,25 @@ class MainWindow(QMainWindow):
         self.stats_model.set_units(self._unit_texts())
         self._update_axis_labels()
 
+    def _map_for(self, c: ChannelInfo):
+        """X map of a channel for the current X source, or None (not plottable, other length)."""
+        if not c.plottable:
+            return None
+        src, _cid = self.x_source
+        if src == SRC_WAVE:
+            return LinearMap(self.model.start_seconds(c), c.wf_increment or 1.0)
+        if src == SRC_INDEX:
+            return LinearMap(0.0, 1.0)
+        if self.x_array is not None and c.length == self.x_array.x.size:
+            return self.x_array
+        return None
+
     def _build_maps(self) -> None:
-        model = self.model
         self.maps = {}
-        src, cid = self.x_source
         for c in self.current:
-            if not c.plottable:
-                continue
-            if src == SRC_WAVE:
-                self.maps[c.id] = LinearMap(model.start_seconds(c), c.wf_increment or 1.0)
-            elif src == SRC_INDEX:
-                self.maps[c.id] = LinearMap(0.0, 1.0)
-            elif self.x_array is not None and c.length == self.x_array.x.size:
-                self.maps[c.id] = self.x_array
+            m = self._map_for(c)
+            if m is not None:
+                self.maps[c.id] = m
 
     def _items(self, visible_only: bool) -> list[PlotItem]:
         vis = set(self.plot.visible_cids()) if visible_only else None
@@ -1412,6 +1455,91 @@ class MainWindow(QMainWindow):
         if gen == self.gen:
             self._set_status(msg)
 
+    # ================================================================ convert
+
+    def convert_file(self) -> None:
+        """Convert the file (or the selected channels, or the visible range) to HDF5, raw binary or TDMS."""
+        if self.model is None:
+            return
+        if self._converting:
+            QMessageBox.information(self, "Convert", "A conversion is running. Wait for it or cancel it.")
+            return
+        sel = [c.id for c in self.current]
+        dlg = ConvertDialog(self, self.model.path, len(self.model.channels), len(sel),
+                            fmt=str(self.settings.value("convert/format", "hdf5")),
+                            out_dir=str(self.settings.value("convert/dir", "") or ""),
+                            can_visible=bool(self._items(visible_only=False)))
+        if dlg.exec() != QDialog.Accepted:
+            return
+        fmt, path, selected_only, visible = dlg.values()
+        self.settings.setValue("convert/format", fmt)
+        self.settings.setValue("convert/dir", os.path.dirname(path))
+        cids = sel if selected_only else None
+        ranges = None
+        self._convert_notes = []
+        if visible:
+            ranges, whole = self._convert_ranges(cids if cids is not None else [c.id for c in self.model.channels])
+            if whole:
+                self._convert_notes.append(
+                    f"{len(whole)} channels have no X axis in this view (not numeric, X-Y or another length). "
+                    f"They were written with all samples: {', '.join(whole[:5])}{' ...' if len(whole) > 5 else ''}")
+        self._convert_seq += 1
+        self._set_converting(True)
+        self.engine.request_convert(ConvertRequest(self._convert_seq, path, fmt, cids, ranges))
+        self._set_status(f"Converting to {os.path.basename(path)} ...")
+        self.progress.setValue(0)
+        self.progress.show()
+
+    def _convert_ranges(self, cids: list[int]) -> tuple[dict, list[str]]:
+        """Sample ranges inside the visible X range ({cid: (first, stop)}), and the channels without one."""
+        xa, xb = self.plot.view_x_range()
+        ranges, whole = {}, []
+        for cid in cids:
+            c = self.model.channels[cid]
+            m = self._map_for(c)
+            if m is None or (isinstance(m, ArrayMap) and not m.monotonic):
+                if c.length:
+                    whole.append(c.label)
+                continue
+            s, e = self._range(c)
+            if isinstance(m, ArrayMap):
+                e = min(e, m.x.size)
+            ranges[cid] = inner_range(m, xa, xb, s, e)
+        return ranges, whole
+
+    def cancel_conversion(self) -> None:
+        if self._converting:
+            self.engine.cancel_convert()
+            self._set_status("Cancelling the conversion ...")
+
+    def _set_converting(self, on: bool) -> None:
+        self._converting = on
+        self.cancel_btn.setVisible(on)
+        self.act_cancel_convert.setEnabled(on)
+        self.act_convert.setEnabled(not on)
+
+    def _on_convert_done(self, gen: int, seq: int, result) -> None:
+        if gen != self.gen or seq != self._convert_seq:
+            return
+        self._set_converting(False)
+        ok, msg, notes = result
+        notes = self._convert_notes + list(notes)
+        self._convert_notes = []
+        self.progress.hide()
+        self._set_status(msg)
+        if ok and notes:
+            QMessageBox.information(self, "Convert", msg + "\n\n" + "\n\n".join(notes))
+        elif not ok and not msg.startswith("Conversion cancelled"):
+            QMessageBox.warning(self, "Convert", msg)
+
+    def _conversion_stop_ok(self, action: str) -> bool:
+        """True if no conversion runs, or the user agrees to stop it (its partial file is removed)."""
+        if not self._converting:
+            return True
+        return QMessageBox.question(
+            self, "Convert", f"A conversion is running. {action} stops it and no file is written.\n\n"
+                             f"{action} now?") == QMessageBox.Yes
+
     # ================================================================ drag and drop, help
 
     def dragEnterEvent(self, ev) -> None:
@@ -1441,7 +1569,8 @@ class MainWindow(QMainWindow):
             "Table\n"
             "  Ctrl+C: copy the selected cells (full precision)\n\n"
             "File\n"
-            "  Ctrl+O open, F5 reload, Ctrl+E export CSV, drag and drop a file"))
+            "  Ctrl+O open, F5 reload, Ctrl+E export CSV, drag and drop a file\n"
+            "  Ctrl+Shift+E convert to HDF5, raw binary or TDMS"))
 
     def _show_about(self) -> None:
         import nptdms
@@ -1452,7 +1581,8 @@ class MainWindow(QMainWindow):
         QMessageBox.about(self, "About TDMS Viewer", (
             f"<b>TDMS Viewer {__version__}</b><br>"
             + (f"{html.escape(build)}<br>" if build else "")
-            + "Fast, read-only viewer for NI TDMS files.<br><br>"
-            f"npTDMS {nptdms.__version__}, pyqtgraph {pyqtgraph.__version__}, "
+            + "Fast viewer for NI TDMS files. It never changes a TDMS file; the converter "
+              "writes new HDF5, raw binary or TDMS files.<br><br>"
+            f"npTDMS {nptdms.__version__}, pyqtgraph {pyqtgraph.__version__}, {_h5py_text()}"
             f"{VERSION_INFO}, NumPy {np.__version__}<br>"
             "All components are free and open source."))

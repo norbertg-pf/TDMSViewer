@@ -156,6 +156,17 @@ class ExportRequest:
     time_cids: frozenset = frozenset()
 
 
+@dataclass
+class ConvertRequest:
+    """Convert the open file to HDF5, raw binary or TDMS (see convert.Converter)."""
+
+    seq: int
+    path: str
+    fmt: str  # "hdf5", "bin" or "tdms"
+    cids: list | None = None  # channel ids; None: all channels and groups
+    ranges: dict | None = None  # {channel id: (first, stop)}; None: all samples
+
+
 class _Store:
     """Engine-side state of one channel."""
 
@@ -248,9 +259,10 @@ class DataEngine(QObject):
     statsReady = Signal(int, int, object)  # gen, seq, {cid: dict}
     xReady = Signal(int, int, object)  # gen, seq, (cid, ArrayMap, t_ref_unix) or error str
     exportDone = Signal(int, int, str)  # gen, seq, message
+    convertDone = Signal(int, int, object)  # gen, seq, (ok, message, notes)
     message = Signal(int, str)  # gen, warning text
 
-    _ORDER = ("open", "close", "xarr", "plot", "copy", "table", "stats", "export")
+    _ORDER = ("open", "close", "xarr", "plot", "copy", "table", "stats", "export", "convert")
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -274,6 +286,7 @@ class DataEngine(QObject):
         self._file_warned = False
         self._stat_checked = 0.0
         self._priority: list[int] = []
+        self._convert_live = None  # seq of the conversion that may run (None: cancel)
         self._pool_workers = max(1, min(4, (os.cpu_count() or 2) - 2))
         self._pool = futures.ThreadPoolExecutor(max_workers=self._pool_workers, thread_name_prefix="tdms-pyramid")
         self._thread = threading.Thread(target=self._run, name="tdms-engine", daemon=True)
@@ -324,6 +337,20 @@ class DataEngine(QObject):
 
     def request_export(self, req: ExportRequest) -> None:
         self._post("export", (self._gen, req))
+
+    def request_convert(self, req: ConvertRequest) -> None:
+        """Start a conversion. A running conversion stops (newest request wins)."""
+        self._convert_live = req.seq
+        self._post("convert", (self._gen, req))
+
+    def cancel_convert(self) -> None:
+        """Stop the conversion: its partial output is removed, convertDone reports it."""
+        self._convert_live = None
+        with self._cv:
+            pending = self._slots.pop("convert", None)
+        if pending is not None:
+            gen, req = pending
+            self.convertDone.emit(gen, req.seq, (False, "Conversion cancelled. No file was written.", []))
 
     def set_priority(self, cids: list[int]) -> None:
         self._priority = list(cids)
@@ -429,6 +456,8 @@ class DataEngine(QObject):
             self._tasks.append(self._x_task(gen, req))
         elif kind == "export":
             self._tasks.append(self._export_task(gen, req))
+        elif kind == "convert":
+            self._tasks.append(self._convert_task(gen, req))
 
     # -- open / load ----------------------------------------------------------------
 
@@ -1245,6 +1274,51 @@ class DataEngine(QObject):
                     os.remove(part)
                 except OSError:
                     pass
+
+    # -- convert --------------------------------------------------------------------
+
+    def _convert_task(self, gen: int, req: ConvertRequest):
+        """Convert the open file (task: one bounded step per next(), cancellable).
+
+        The final fsync runs on the helper pool, so plots stay fast meanwhile.
+        A cancel, a newer file or an error removes all partial output.
+        """
+        from . import convert
+
+        def done(ok: bool, msg: str, notes=()) -> None:
+            self.convertDone.emit(gen, req.seq, (ok, msg, list(notes)))
+
+        if self._convert_live != req.seq:  # cancelled or replaced before the first step
+            done(False, "Conversion cancelled. No file was written.")
+            return
+        try:
+            conv = convert.Converter(self._source, req.path, req.fmt, req.cids, req.ranges, executor=self._pool)
+        except Exception as exc:
+            done(False, f"Conversion failed: {exc}")
+            return
+        steps = conv.run()
+        try:
+            for frac_done, total, text in steps:
+                if self._cancelled(gen) or self._convert_live != req.seq:
+                    steps.close()
+                    if conv.committed:  # the file was complete before the cancel
+                        break
+                    done(False, "Conversion cancelled. No file was written.")
+                    return
+                self.progress.emit(gen, min(0.999, frac_done / max(1, total)), text)
+                yield
+        except Exception as exc:
+            if not isinstance(exc, (convert.ConvertError, OSError)):
+                traceback.print_exc()
+            why = str(exc).strip() or type(exc).__name__
+            done(False, f"Conversion failed: {why}{'' if why.endswith('.') else '.'} No file was written.")
+            return
+        finally:
+            steps.close()
+        res = conv.result
+        msg = res.summary() if res is not None else f"Converted to {req.path}."
+        self.progress.emit(gen, 1.0, msg)
+        done(True, msg, res.notes if res is not None else ())
 
 
 _NS_SAFE_S = 9_000_000_000  # |Unix seconds| that fit datetime64[ns] with margin

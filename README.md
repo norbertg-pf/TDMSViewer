@@ -1,9 +1,9 @@
 # TDMS Viewer
 
-Fast, read-only viewer for NI TDMS files on Ubuntu and Windows. It has the
-functions of the NI "TDMS File Viewer" and adds tools for fast analysis. It is
-free and open source (Python, Qt). DAQ Universal starts it from its toolbar
-(git submodule `external/TDMSViewer`).
+Fast viewer for NI TDMS files on Ubuntu and Windows. It has the functions of
+the NI "TDMS File Viewer", adds tools for fast analysis and a fast converter
+to HDF5, raw binary and TDMS. It is free and open source (Python, Qt). DAQ
+Universal starts it from its toolbar (git submodule `external/TDMSViewer`).
 
 Run from the source folder, in its own virtual environment (`.venv`):
 
@@ -67,7 +67,12 @@ If Qt reports a missing `xcb` plugin, install the system libraries:
   at once. A file that is not complete on the disk yet (for example Google
   Drive still syncing) shows the part that is there, never zeros for the
   missing part.
-- **Read-only.** The viewer never writes to a TDMS file.
+- **Fast converter.** TDMS to HDF5, raw binary + JSON, or defragmented TDMS:
+  all channels, selected channels or the visible X range. Exact values,
+  checked after the write, never a half-written file. Also on the command
+  line without a display (see [Convert](#convert)).
+- **Read-only.** The viewer never changes a TDMS file. The converter writes
+  only new files, never the open file.
 
 ## Functions
 
@@ -86,6 +91,76 @@ If Qt reports a missing `xcb` plugin, install the system libraries:
 | Values table | Lazy, one page of 262 144 rows. The page moves to cursor 1; Start index moves it too. Ctrl+C copies with full precision |
 | Properties | NI order (ASCII sort), NI_ChannelLength, NI_DataType, filter box |
 | Export | Ctrl+E: visible range as CSV (full resolution); graph image: right-click > Export |
+| Convert | Ctrl+Shift+E: HDF5, raw binary + JSON, or TDMS. All or selected channels, all samples or the visible X range. ✕ in the status bar cancels |
+
+## Convert
+
+File > Convert (Ctrl+Shift+E) writes a new file. The source file does not change.
+
+| Format | Contents | Read with |
+|---|---|---|
+| HDF5 `.h5` | One group per TDMS group, one dataset per channel, file order. Properties are attributes with their TDMS types | MATLAB `h5read`, Python `h5py`, HDFView |
+| Raw binary `.bin` + `.json` | `.bin`: only values, each channel in one block, little endian, 64-byte aligned. `.json`: offset, dtype, count, properties, string channels | `numpy.fromfile`, MATLAB `fread` |
+| TDMS `.tdms` | Defragmented copy: blocks of 1 Mi values per channel. Equal segments have no metadata | All TDMS tools. Opens fast, reads any range fast |
+
+Rules:
+
+- **Exact.** Numbers keep their type and bits. Timestamps: TDMS keeps the
+  128-bit value. HDF5 and binary store int64 ns since 1970-01-01 UTC
+  (HDF5 attribute `units`). Property types stay (I16 stays I16).
+- **Scaled and DAQmx channels** are written as the scaled values (float64),
+  as the viewer shows them. Their scaling properties are removed, so no tool
+  scales them twice.
+- **Visible X range.** `wf_start_time` moves by the cut samples (exact to
+  2^-64 s), so the absolute time axis stays correct.
+- **Never a half-written file.** The output is written as `<name>.part`,
+  checked, saved to the disk (fsync) and then renamed. Cancel, an error or
+  a full disk leave no output, and an old file of the same name stays.
+- **Checked.** After the copy, an independent reader (h5py, npTDMS, numpy)
+  reads sample windows of each channel back and compares them with the
+  source. The free disk space is checked before the copy.
+
+Command line, without a window (no display or Qt needed):
+
+```bash
+tdmsviewer --to hdf5 measurement.tdms
+```
+
+```bash
+tdmsviewer --to tdms -o converted/ *.tdms
+```
+
+```bash
+tdmsviewer --to bin --channels 'Magnet/*' --force run.tdms
+```
+
+Output next to each input (`measurement.h5`, `run.bin` + `run.json`,
+`x_converted.tdms`) or in the `-o` folder. `--force` replaces files,
+`--no-sync` does not wait for the disk. Exit code 0: all files converted.
+From Python: `tdmsviewer.convert.convert_file("run.tdms", "run.h5", "hdf5")`.
+
+Read one raw binary channel (Python):
+
+```python
+import json, numpy as np
+c = json.load(open("run.json"))["groups"][0]["channels"][0]
+y = np.fromfile("run.bin", dtype=c["dtype"], count=c["count"], offset=c["offset"])
+```
+
+MATLAB: `fseek` to `offset`, then `fread(f, count, type)` for number
+channels (`type` is for example `float64`, `int16`; bool: `uint8`).
+
+How the converter is fast:
+
+1. **Copy in the kernel.** Plain channel data goes from the source to the
+   output with `copy_file_range`: no copy through Python, one forward pass
+   over the source file.
+2. **HDF5 without its write path.** The datasets get their disk space when
+   they are made; the values go straight to their file offsets.
+3. **One pass for small pieces.** Interleaved data and small segments are
+   read in one pass per channel family, with large reads.
+4. **Constant memory.** 3 to 60 MB for any file size (more segments: more
+   metadata). npTDMS reads the whole file into RAM first.
 
 ## Performance
 
@@ -116,6 +191,25 @@ Large DAQ Universal file: 18.4 GB, 288 segments of 64 MB (1 s each),
 | Peak RAM | 5.85 GB | 5.20 GB |
 | Open, half of the file on a slow drive (0.3 s per request) | 88 s, no progress | 76 s, with progress |
 | Open another file during that open | waits until that open ends | 0.3 s |
+
+Converter: 512 MB files (16 channels x 4M float64 samples), warm page
+cache, same machine. npTDMS = `TdmsFile.read` + `as_hdf` / `tofile` /
+`TdmsWriter` (no fsync). Full table: `bench/bench_convert.py`.
+
+| File | Format | Converter | npTDMS | Gain | RAM: converter / npTDMS |
+|---|---|---|---|---|---|
+| 500 segments | HDF5 | 0.27 s | 0.59 s | 2.2x | 4 MB / 492 MB |
+| 500 segments | binary | 0.30 s | 0.56 s | 1.9x | 3 MB / 491 MB |
+| 500 segments | TDMS | 0.29 s | 0.69 s | 2.4x | 11 MB / 491 MB |
+| interleaved, 1000 segments | HDF5 | 0.68 s | 1.45 s | 2.1x | 16 MB / 493 MB |
+| interleaved, 1000 segments | binary | 0.59 s | 1.72 s | 2.9x | 14 MB / 492 MB |
+| interleaved, 1000 segments | TDMS | 0.64 s | 1.74 s | 2.7x | 15 MB / 492 MB |
+| 20 000 small segments | TDMS | 1.63 s | 3.16 s | 1.9x | 58 MB / 531 MB |
+
+With fsync (the default: the data is on the disk) each conversion takes
+about 1 s here: the speed of this disk. The converted 20 000-segment file
+has 4 segments: open + read 1000 samples takes 43 ms in the viewer and
+20 ms in npTDMS (source: 1526 ms and 1220 ms, 35x and 60x faster).
 
 ![File with all channels](docs/screenshot_file.png)
 ![Group, cursors and statistics](docs/screenshot_cursors_statistics.png)
@@ -164,6 +258,28 @@ Large DAQ Universal file: 18.4 GB, 288 segments of 64 MB (1 s each),
   no read that only takes cached bytes: table values of channels on disk
   come from the worker thread (a short delay, the window does not wait).
 
+Converter:
+
+- The fsync waits until the data is on the disk: on a slow disk this save
+  step takes the longest (it is the real write time). `--no-sync` skips it
+  on the command line (not safe at a power loss).
+- HDF5 output needs `h5py` (in `requirements.txt`). HDF5 files are not
+  compressed: they are as large as the data (and fastest to read).
+- Scaled and DAQmx channels become float64 (8 bytes per value, also if the
+  raw data was int16). EXT (80-bit) channels become float64.
+- String channels stay in RAM during the conversion. In raw binary they are
+  in the `.json` file. HDF5 strings cannot hold NUL characters (written as
+  U+FFFD, with a note). HDF5 names cannot hold `/` (written as `_`; the
+  attribute `tdms_name` has the original name).
+- A cut TDMS file starts at the cut (`wf_start_time` moves). A tool that
+  shows only `wf_start_offset` shows time from the cut.
+- A file with very many segments still opens slowly (npTDMS, see above):
+  most of its conversion time is the open. The converted TDMS file opens
+  in milliseconds.
+- Windows and macOS have no `copy_file_range`: the converter reads and
+  writes through a buffer (about 20 % slower in Linux tests). On Windows
+  the copy writes the output in order (NTFS fills gaps with zeros).
+
 ## Develop
 
 ```bash
@@ -174,7 +290,8 @@ python3 -m tdmsviewer file.tdms
 ```
 
 Dependencies: NumPy (BSD), npTDMS (LGPL-3.0), pyqtgraph (MIT), and one Qt
-binding: PySide6 (LGPL-3.0) or PyQt5 (GPL-3.0). The test suite passes with the oldest and the newest
+binding: PySide6 (LGPL-3.0) or PyQt5 (GPL-3.0). h5py (BSD) only for HDF5
+output (`pip install -e ".[hdf5]"`). The test suite passes with the oldest and the newest
 allowed versions: NumPy 1.26 and 2.4, npTDMS 1.11, PySide6 6.8 and 6.11,
 pyqtgraph 0.13.7 and 0.14. npTDMS and pyqtgraph are capped below their next
 minor version, because the viewer uses their internals.

@@ -598,3 +598,42 @@ def test_fuzz_layouts_against_nptdms(seed, write_tdms, opened, monkeypatch):
             lo, hi = tb.clamp_window(n, a, bb)
             for (c, _r), got in zip(members, outs):
                 tb.assert_same_values(got, o.ref_data(c)[lo:hi], f"seed {seed} {c.path} [{a}, {bb})")
+
+
+# -- byte runs (converter copy) --------------------------------------------------------
+
+@pytest.mark.parametrize("name", ["chunks", "single_channel_chunks", "contiguous", "growing", "raw_only",
+                                  "truncated_chunk_edge", "waveform"])
+def test_byte_runs_rebuild_the_values(name, scenario, opened, rng):
+    """The bytes of byte_runs(a, b), in order, are the values [a, b) (any window, clamped)."""
+    path, builder, notes = scenario(name)
+    o = opened(path)
+    chans = _all_channels(o)
+    checked = 0
+    for ch, r in zip(chans, fastread.make_fast_readers(o.tdms, chans, o.fd)):
+        if not isinstance(r, fastread.FastChannelReader) or not r.plain:
+            continue
+        n, isz = r.length, r.dtype.itemsize
+        for a, b in tb.windows(n, rng, count=30):
+            lo, hi = tb.clamp_window(n, a, b)
+            offs, firsts, counts = r.byte_runs(a, b)
+            assert int(counts.sum()) == max(0, hi - lo) and (counts > 0).all()
+            if hi > lo:
+                assert firsts[0] == lo and (firsts[1:] == firsts[:-1] + counts[:-1]).all()
+            raw = b"".join(fastread.pread(o.fd, int(c) * isz, int(f)) for f, c in zip(offs, counts))
+            got = np.frombuffer(raw, dtype=r.dtype.newbyteorder("<")).astype(r.dtype)
+            tb.assert_same_values(got, r.read(lo, hi), f"{ch.path} [{a}, {b})")
+        checked += 1
+    assert checked
+
+
+def test_byte_runs_refuse_values_with_gaps(scenario, opened):
+    """Interleaved or big-endian values are not plain: no byte runs (the converter reads them)."""
+    for name in ("interleaved", "big_endian"):
+        o = opened(scenario(name)[0])
+        chans = _all_channels(o)
+        readers = [r for r in fastread.make_fast_readers(o.tdms, chans, o.fd)
+                   if isinstance(r, fastread.FastChannelReader) and r.dtype.itemsize > 1]
+        assert readers and not any(r.plain for r in readers)
+        with pytest.raises(FastPathError):
+            readers[0].byte_runs(0, 1)

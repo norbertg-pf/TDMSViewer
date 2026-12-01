@@ -38,6 +38,7 @@ from __future__ import annotations
 import errno
 import io
 import logging
+import operator
 import os
 import struct
 import threading
@@ -50,7 +51,7 @@ from nptdms.timestamp import TdmsTimestamp
 
 from . import fastread
 from .fastread import nptdms_read
-from .xaxis import TimeRef
+from .timeref import TimeRef
 
 _log = logging.getLogger(__name__)
 
@@ -141,6 +142,22 @@ def tdms_time_to_ns(seconds, fractions):
     out = ((sec - _EPOCH_OFFSET_S) * 1_000_000_000 + ns).astype("datetime64[ns]")
     if not all_ok:
         out = np.where(ok, out, np.datetime64("NaT", "ns"))
+    return out
+
+
+# Raw TDMS timestamps (lossless): the 16 bytes of the little-endian file format.
+RAW_TIME_DTYPE = np.dtype([("second_fractions", "<u8"), ("seconds", "<i8")])
+
+
+def _raw_times(v) -> np.ndarray:
+    """npTDMS raw timestamps (TimestampArray, any byte order) -> RAW_TIME_DTYPE array."""
+    a = np.asarray(v)
+    if a.dtype == RAW_TIME_DTYPE:
+        return np.ascontiguousarray(a).view(np.ndarray)
+    out = np.empty(a.shape[0], dtype=RAW_TIME_DTYPE)
+    if a.shape[0]:
+        out["seconds"] = a["seconds"]
+        out["second_fractions"] = a["second_fractions"]
     return out
 
 
@@ -317,6 +334,72 @@ def _patch_segment_hook() -> None:
 
 
 _patch_segment_hook()
+
+
+class _PropList(list):
+    """[(name, value), ...] of one object in one segment; `codes`: their TDMS type codes."""
+
+    __slots__ = ("codes",)
+
+
+def _patch_property_types() -> None:
+    """Record the TDMS type code of each property (npTDMS keeps only the value).
+
+    The converter writes properties with their original types (for example
+    I16 stays I16, not I32). Codes are kept per reader:
+    reader._tdmsviewer_prop_types[path][name] = code (last value wins, as npTDMS).
+    One loop reads values and codes (no call per property), so files that
+    repeat properties in every segment open as fast as before.
+    """
+    try:
+        from nptdms.reader import TdmsReader
+        from nptdms.tdms_segment import TdmsSegment
+    except Exception:  # pragma: no cover - depends on npTDMS version
+        return
+    read_props = getattr(TdmsSegment, "_read_object_properties", None)
+    update = getattr(TdmsReader, "_update_object_properties", None)
+    if read_props is None or update is None or getattr(read_props, "_tdmsviewer_types", False):  # pragma: no cover
+        return
+    unpack = struct.unpack
+    read_string = _nt.String.read  # uses the patched decoder (looked up per call)
+    first = operator.itemgetter(0)
+
+    def _read_object_properties(self, file, endianness):
+        num = unpack(endianness + "L", file.read(4))[0]
+        if not num:
+            return None
+        types = _nt.tds_data_types
+        u32 = endianness + "L"
+        props = _PropList()
+        codes = []
+        for _ in range(num):
+            name = read_string(file, endianness)
+            code = unpack(u32, file.read(4))[0]
+            props.append((name, types[code].read(file, endianness)))
+            codes.append(code)
+        props.codes = codes
+        return props
+
+    def _update_object_properties(self, segment_object_properties):
+        update(self, segment_object_properties)
+        if segment_object_properties:
+            table = self.__dict__.setdefault("_tdmsviewer_prop_types", {})
+            for path, props in segment_object_properties.items():
+                codes = getattr(props, "codes", None)
+                if codes is not None:
+                    known = table.get(path)
+                    if known is None:
+                        known = table[path] = {}
+                    known.update(zip(map(first, props), codes))
+
+    _read_object_properties._tdmsviewer_types = True
+    _read_object_properties._tdmsviewer_orig = read_props  # the npTDMS originals (benchmarks)
+    _update_object_properties._tdmsviewer_orig = update
+    TdmsSegment._read_object_properties = _read_object_properties
+    TdmsReader._update_object_properties = _update_object_properties
+
+
+_patch_property_types()
 
 
 # -- npTDMS log capture ------------------------------------------------------
@@ -1090,18 +1173,29 @@ class TdmsSource:
 
     # -- data access (worker thread) --------------------------------------------
 
+    def fileno(self) -> int:
+        """OS file descriptor of the fast readers (read-only), or -1."""
+        return self._fd
+
     def is_fast(self, cid: int) -> bool:
         return self._fast[cid] is not None
 
     def fast_reader(self, cid: int):
         return self._fast[cid]
 
-    def read(self, cid: int, start: int, stop: int) -> np.ndarray:
-        """Native values [start, stop) of channel cid."""
+    def read(self, cid: int, start: int, stop: int, raw_time: bool = False) -> np.ndarray:
+        """Native values [start, stop) of channel cid.
+
+        raw_time: timestamp channels give the stored TDMS values
+        (RAW_TIME_DTYPE, lossless) instead of datetime64[ns].
+        """
         info = self.model.channels[cid]
+        raw = raw_time and info.kind == KIND_TIME
         start = max(0, start)
         stop = min(info.length, stop)
         if stop <= start:
+            if raw:
+                return np.empty(0, dtype=RAW_TIME_DTYPE)
             return np.empty(0, dtype=info.dtype if info.kind != KIND_EMPTY else np.float64)
         fast = self._fast[cid]
         if fast is not None:
@@ -1111,7 +1205,7 @@ class TdmsSource:
         fh = getattr(self._file._reader, "_file", None)
         pos = fh.tell() if fh is not None else None
         try:
-            a = self._nptdms_values(cid, start, stop)
+            a = self._nptdms_values(cid, start, stop, raw)
         finally:
             if pos is not None:
                 fh.seek(pos)
@@ -1119,17 +1213,18 @@ class TdmsSource:
             a = a.astype(a.dtype.newbyteorder("="))
         return a
 
-    def _nptdms_values(self, cid: int, start: int, stop: int) -> np.ndarray:
+    def _nptdms_values(self, cid: int, start: int, stop: int, raw_time: bool = False) -> np.ndarray:
         """Values [start, stop) from npTDMS; one read per run without gaps (see _gap_cuts)."""
         ch = self._channels[cid]
         cuts = self._cuts.get(cid)
         if cuts is None:
             cuts = self._cuts[cid] = _gap_cuts(ch)
         bounds = [int(v) for v in cuts[(cuts > start) & (cuts < stop)]] + [stop]
+        conv = _raw_times if raw_time else _to_datetime64
         parts = []
         a = start
         for b in bounds:
-            parts.append(np.asarray(_to_datetime64(nptdms_read(ch, a, b - a))))
+            parts.append(np.asarray(conv(nptdms_read(ch, a, b - a))))
             a = b
         out = parts[0] if len(parts) == 1 else np.concatenate(parts)
         if out.shape[0] > stop - start:
@@ -1149,15 +1244,20 @@ class TdmsSource:
             raise IOError(f"short read: {a.size} of {out.size} values")
         out[:] = a
 
-    def data_chunks(self):
-        """Yield (channel id, offset, values) for all channels in file order."""
+    def data_chunks(self, raw_time: bool = False):
+        """Yield (channel id, offset, values) for all channels in file order.
+
+        raw_time: timestamp values as RAW_TIME_DTYPE (lossless), see read().
+        """
         by_key = {(c.group_name, c.name): i for i, c in enumerate(self._channels)}
+        conv = _raw_times if raw_time else _to_datetime64
+        times = {c.id for c in self.model.channels if c.kind == KIND_TIME}
         for chunk in self._file.data_chunks():
             for g in chunk.groups():
                 for cc in g.channels():
                     cid = by_key.get((g.name, cc.name))
                     if cid is not None and len(cc):
-                        a = np.asarray(_to_datetime64(cc[:]))
+                        a = np.asarray(conv(cc[:]) if cid in times else _to_datetime64(cc[:]))
                         if cid in self._ext:
                             a = _ext_view(a)
                         if not a.dtype.isnative:
@@ -1177,6 +1277,32 @@ class TdmsSource:
         except Exception:
             return False
         return False
+
+    def object_properties(self, path: str) -> tuple[dict, dict]:
+        """(raw property values, TDMS type codes) of one object ("/" = the file).
+
+        Raw values are as npTDMS reads them: timestamps as TdmsTimestamp
+        (lossless), EXT as float. Codes: name -> TDMS type code, or None
+        if unknown. Both keep the file order of the properties.
+        """
+        reader = self._file._reader
+        meta = reader.object_metadata.get(path)
+        props = dict(meta.properties) if meta is not None else {}
+        known = getattr(reader, "_tdmsviewer_prop_types", {}).get(path, {})
+        return props, {k: known.get(k) for k in props}
+
+    def is_scaled(self, cid: int) -> bool:
+        """True if npTDMS scales the stored values of channel cid (NI scaling or DAQmx)."""
+        ch = self._channels[cid]
+        try:
+            from nptdms.scaling import get_scaling
+
+            if ch.data_type is getattr(_nt, "DaqMxRawData", None):
+                return True
+            group = self._file[ch.group_name]
+            return get_scaling(ch.properties, group.properties, self._file.properties) is not None
+        except Exception:
+            return False
 
     def drain_warnings(self) -> list[str]:
         return _capture.take() + self._note_warnings()

@@ -17,3 +17,10 @@ QT_QPA_PLATFORM=offscreen python3 bench/bench_engine.py --files none --extra my.
 QT_QPA_PLATFORM=offscreen PYQTGRAPH_QT_LIB=PySide6 python3 bench/bench_gui.py
 QT_QPA_PLATFORM=offscreen PYQTGRAPH_QT_LIB=PyQt5 python3 bench/bench_gui.py
 ```
+
+`bench_convert.py` measures the converter (HDF5, raw binary, TDMS) against npTDMS (`TdmsFile.read` + `as_hdf` / `tofile` / `TdmsWriter`) on three synthetic files: 500 segments, 20000 small segments, interleaved. Each run is a child process (peak RAM per run), with a warm page cache and a synced disk. No Qt needed.
+
+```bash
+python3 bench/bench_convert.py > bench_convert.md                 # 3 files of 512 MB, about 5 min
+python3 bench/bench_convert.py --samples 1000000 --files multi    # quick
+```

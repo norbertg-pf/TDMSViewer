@@ -60,9 +60,9 @@ python3 -m venv "${VENV}"
 SITE="$("${VENV}/bin/python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
 rm -f "${SITE}/tdmsviewer/_build.txt"
 if [[ "${LINK}" == 1 ]]; then
-    "${VENV}/bin/python" -m pip install -e "${SRC}[pyside6]"
+    "${VENV}/bin/python" -m pip install -e "${SRC}[pyside6,hdf5]"
 else
-    "${VENV}/bin/python" -m pip install "${SRC}[pyside6]"
+    "${VENV}/bin/python" -m pip install "${SRC}[pyside6,hdf5]"
     # Replace the copy with the code of this folder, also if the version number is the same.
     "${VENV}/bin/python" -m pip install --no-deps --force-reinstall "${SRC}" >/dev/null
     # Build number of this folder into the copy (-I: import the copy, not this folder).
