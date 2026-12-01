@@ -1293,7 +1293,7 @@ def cli(args) -> int:
         if not os.path.isdir(out_dir):
             print(f"tdmsviewer: -o must be an existing folder for {len(files)} files: {out_dir}", file=sys.stderr)
             return 2
-    tty = sys.stderr.isatty()
+    tty = sys.stderr is not None and sys.stderr.isatty()  # None: started without a console (Windows)
     rc = 0
     for path in files:
         if out_dir is not None:

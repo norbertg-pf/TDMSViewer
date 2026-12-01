@@ -25,6 +25,10 @@ test = ["pytest>=7", "pytest-qt>=4", "h5py>=3.12,<4"]
 [project.scripts]
 tdmsviewer = "tdmsviewer.app:main"
 
+[project.gui-scripts]
+# Windows: tdmsviewer-gui.exe starts the window without a console (Start menu, double-click).
+tdmsviewer-gui = "tdmsviewer.app:main"
+
 [tool.setuptools.dynamic]
 version = {attr = "tdmsviewer.__version__"}
 
