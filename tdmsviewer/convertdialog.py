@@ -144,7 +144,7 @@ class ConvertDialog(QDialog):
             QMessageBox.warning(self, "Convert", f"The folder does not exist:\n{folder}")
             return
         for s in (self._src, self._src + "_index"):
-            if any(convert._same_file(p, s) for p in convert.output_files(path, fmt)):
+            if any(convert._same_file(p, s) for p in convert.written_paths(path, fmt)):
                 QMessageBox.warning(self, "Convert", "The output would replace the open TDMS file. "
                                                      "Use another file name.")
                 return

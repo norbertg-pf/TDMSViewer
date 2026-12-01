@@ -25,7 +25,7 @@ def main(argv: list[str] | None = None) -> int:
     conv.add_argument("--force", action="store_true", help="replace existing output files")
     conv.add_argument("--no-sync", action="store_true",
                       help="do not wait until the data is on the disk (faster; not safe at a power loss)")
-    args, qt_args = parser.parse_known_args(argv)
+    args, qt_args = parser.parse_known_intermixed_args(argv)  # files may also follow -o PATH
     if args.version:  # before Qt starts: fast, also without a display
         print(f"tdmsviewer {buildinfo.version_text()}")
         return 0

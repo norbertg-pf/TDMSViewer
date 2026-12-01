@@ -326,6 +326,12 @@ def test_property_types_preserved(tmp_path, open_source):
     jp = doc["groups"][0]["channels"][0]["properties"]
     assert jp["u64"] == 2**63 + 5 and jp["nan"] == "NaN" and jp["yes"] is True
     assert jp["stamp"].endswith("Z") and jp["text"] == "Grüße µV"
+    want = {"i8": "int8", "i16": "int16", "i32": "int32", "i64": "int64", "u8": "uint8", "u16": "uint16",
+            "u32": "uint32", "u64": "uint64", "f32": "float32", "f64": "float64", "nan": "float64",
+            "text": "string", "yes": "bool", "stamp": "timestamp"}
+    for types in (doc["property_types"], doc["groups"][0]["property_types"],
+                  doc["groups"][0]["channels"][0]["property_types"]):
+        assert types == want  # JSON numbers lose the TDMS type: property_types keeps it
 
 
 def test_hdf5_names_nul_and_large_attributes(tmp_path, open_source):
@@ -517,12 +523,108 @@ def test_check_finds_a_wrong_byte(fmt, big_source, tmp_path, monkeypatch):
     def bad_copy(self):
         yield from orig(self)
         o = self._outs[0]
-        os.pwrite(self._out.fd, b"\x5a" * 8, o.dsts[0] + 8)
+        cv._pwrite(self._out.fd, b"\x5a" * 8, o.dsts[0] + 8)  # os.pwrite does not exist on Windows
 
     monkeypatch.setattr(cv.Converter, "_copy", bad_copy)
     with pytest.raises(cv.ConvertError, match="Check failed"):
         run(big_source, tmp_path / f"x{cv.FORMATS[fmt]}", fmt)
     assert os.listdir(tmp_path) == ["big.tdms"]
+
+
+@pytest.mark.parametrize("source_name, out_name, fmt", [
+    ("result.h5.part", "result.h5", "hdf5"),       # the temporary file of the output is the source
+    ("result.tdms.part", "result.tdms", "tdms"),
+    ("x.json.part", "x.bin", "bin"),               # the temporary JSON file is the source
+])
+def test_source_named_like_a_temporary_file_is_refused(source_name, out_name, fmt, scenario, open_source, tmp_path):
+    path, _b, _n = scenario("contiguous")
+    src_path = tmp_path / source_name
+    src_path.write_bytes(open(path, "rb").read())
+    before = src_path.read_bytes()
+    src = open_source(src_path)
+    with pytest.raises(cv.ConvertError, match="replace the open TDMS file"):
+        cv.Converter(src, str(tmp_path / out_name), fmt)
+    assert src_path.read_bytes() == before
+    assert sorted(os.listdir(tmp_path)) == sorted([source_name, os.path.basename(os.path.dirname(path))])
+
+
+def test_written_paths_cover_every_touched_file(tmp_path):
+    """The source check covers outputs, .part files, rollback copies and the old index (TDMS)."""
+    o = str(tmp_path / "o")
+    assert cv.written_paths(o + ".h5", "hdf5") == [o + ".h5", o + ".h5.part"]
+    assert cv.written_paths(o + ".tdms", "tdms") == [o + ".tdms", o + ".tdms.part", o + ".tdms_index"]
+    paths = cv.written_paths(o + ".bin", "bin")
+    assert paths[:4] == [o + ".bin", o + ".json", o + ".bin.part", o + ".json.part"]
+    assert paths[4:] == [f"{o}.bin.{os.getpid()}.old", f"{o}.json.{os.getpid()}.old"]
+
+
+def _old_bin_pair(tmp_path):
+    out = tmp_path / "o.bin"
+    out.write_bytes(b"old bin")
+    (tmp_path / "o.json").write_text("old json")
+    return out
+
+
+def _assert_old_pair_only(tmp_path, out):
+    assert out.read_bytes() == b"old bin" and (tmp_path / "o.json").read_text() == "old json"
+    assert sorted(f for f in os.listdir(tmp_path) if f.startswith("o.")) == ["o.bin", "o.json"]  # no .part, no .old
+
+
+def test_bin_pair_rolls_back_when_the_second_rename_fails(big_source, tmp_path, monkeypatch):
+    """New .bin in place, then the .json rename fails: the old complete pair comes back."""
+    out = _old_bin_pair(tmp_path)
+    real = os.replace
+
+    def replace(a, b):
+        if str(a).endswith("o.json.part"):
+            raise PermissionError(errno.EACCES, "locked by another program")
+        return real(a, b)
+
+    monkeypatch.setattr(cv.os, "replace", replace)
+    with pytest.raises(PermissionError):
+        run(big_source, out, "bin")
+    _assert_old_pair_only(tmp_path, out)
+
+
+def test_bin_pair_untouched_when_an_old_file_is_locked(big_source, tmp_path, monkeypatch):
+    """The old .bin cannot move aside (open in another program): nothing changes."""
+    out = _old_bin_pair(tmp_path)
+    real = os.replace
+
+    def replace(a, b):
+        if str(a).endswith("o.bin") and str(b).endswith(".old"):
+            raise PermissionError(errno.EACCES, "locked by another program")
+        return real(a, b)
+
+    monkeypatch.setattr(cv.os, "replace", replace)
+    with pytest.raises(PermissionError):
+        run(big_source, out, "bin")
+    _assert_old_pair_only(tmp_path, out)
+
+
+def test_bin_pair_keeps_old_files_if_they_cannot_come_back(big_source, tmp_path, monkeypatch):
+    """Worst case (the rollback fails too): the error names the old files, which stay on the disk."""
+    out = _old_bin_pair(tmp_path)
+    real = os.replace
+
+    def replace(a, b):
+        if str(a).endswith("o.json.part") or str(a).endswith(".old"):
+            raise PermissionError(errno.EACCES, "locked by another program")
+        return real(a, b)
+
+    monkeypatch.setattr(cv.os, "replace", replace)
+    with pytest.raises(cv.ConvertError, match="kept as") as err:
+        run(big_source, out, "bin")
+    kept = [f for f in os.listdir(tmp_path) if f.endswith(".old")]
+    assert sorted(kept) == sorted(os.path.basename(p) for p in str(err.value).split("kept as: ")[1].split(", "))
+    assert sorted(open(tmp_path / f, "rb").read() for f in kept) == [b"old bin", b"old json"]
+
+
+def test_bin_pair_replaced_together(big_source, tmp_path):
+    out = _old_bin_pair(tmp_path)
+    run(big_source, out, "bin")
+    assert out.read_bytes() != b"old bin" and json.loads((tmp_path / "o.json").read_text())["data_file"] == "o.bin"
+    assert not [f for f in os.listdir(tmp_path) if f.endswith((".old", ".part"))]
 
 
 def test_stale_index_of_old_output_removed(big_source, tmp_path):
@@ -565,26 +667,6 @@ def test_copy_paths_give_the_same_file(fmt, scenario, open_source, tmp_path, mon
         m.setattr(cv, "_pwrite", lambda fd, mv, off: (os.lseek(fd, off, os.SEEK_SET), os.write(fd, mv))[1])
         m.delattr(cv.os, "copy_file_range", raising=False)
         assert _variant_bytes(src, tmp_path, fmt, "windows") == ref
-
-
-def test_bin_never_pairs_new_data_with_old_json(big_source, tmp_path, monkeypatch):
-    """The old .json cannot be removed (locked on Windows): nothing changes, the old pair stays."""
-    out = tmp_path / "o.bin"
-    out.write_bytes(b"old bin")
-    (tmp_path / "o.json").write_text("old json")
-    real = cv._remove
-
-    def locked(path):
-        if path.endswith("o.json"):
-            raise PermissionError(errno.EACCES, "file is open in another program")
-        real(path)
-
-    monkeypatch.setattr(cv, "_remove", locked)
-    with pytest.raises(PermissionError):
-        run(big_source, out, "bin")
-    assert out.read_bytes() == b"old bin" and (tmp_path / "o.json").read_text() == "old json"
-    monkeypatch.setattr(cv, "_remove", real)
-    assert not [f for f in os.listdir(tmp_path) if f.endswith(".part")]
 
 
 @pytest.mark.parametrize("fmt", FORMATS)
@@ -677,6 +759,30 @@ def test_cli_converts(scenario, tmp_path, capsys):
         main(["-o", "x.h5", p1])  # -o without --to
 
 
+def test_cli_refuses_colliding_outputs(scenario, tmp_path, capsys):
+    """Two inputs must never write the same output; an output must never be an input."""
+    from tdmsviewer.app import main
+
+    p1, _b, _n = scenario("waveform")
+    d2 = tmp_path / "other"
+    d2.mkdir()
+    p2 = d2 / os.path.basename(p1)  # the same file name in another folder
+    p2.write_bytes(open(p1, "rb").read())
+    outdir = tmp_path / "outs"
+    outdir.mkdir()
+    before = open(p1, "rb").read()
+    assert main(["--to", "hdf5", "--force", p1, str(p2), "-o", str(outdir)]) == 2  # same name, one folder
+    assert main(["--to", "tdms", "--force", p1, p1, "-o", str(outdir)]) == 2  # the same input twice
+    assert main(["--to", "tdms", "--force", p1, "-o", p1]) == 2  # the output is the input
+    assert os.listdir(outdir) == []  # nothing written
+    assert open(p1, "rb").read() == before
+    err = capsys.readouterr().err
+    assert "give the same output file" in err and "is an input file" in err
+    p3, _b, _n = scenario("contiguous")
+    assert main(["--to", "hdf5", p1, "-o", str(outdir), p3]) == 0  # files after -o are inputs too
+    assert sorted(os.listdir(outdir)) == ["contiguous.h5", "waveform.h5"]
+
+
 def test_cli_runs_without_qt(scenario, tmp_path):
     """Conversion on a server: no Qt module is imported."""
     p, _b, _n = scenario("all_dtypes")
@@ -714,16 +820,17 @@ def test_engine_convert_cancel_and_new_file(engine_driver, scenario, tmp_path, m
     ok, msg, notes = drv.wait("convertDone", lambda g, s, r: g == gen and s == seq)[2]
     assert ok and msg.startswith("Converted 3 channels") and out.exists()
     assert drv.rec.find("progress", lambda g, f, t: g == gen and f == 1.0 and t == msg)
-    # Cancel while the worker is inside the copy (a gate holds it there: no timing race).
+    # Cancel while the worker is inside the conversion (a gate holds it at the copy: no timing
+    # race; the same point on all systems, also where there is no kernel copy).
     entered, gate = threading.Event(), threading.Event()
-    orig = cv._Output.copy
+    orig = cv.Converter._copy
 
-    def held_copy(self, *a):
+    def held_copy(self):
         entered.set()
         gate.wait(10)
-        return orig(self, *a)
+        yield from orig(self)
 
-    monkeypatch.setattr(cv._Output, "copy", held_copy)
+    monkeypatch.setattr(cv.Converter, "_copy", held_copy)
     out2 = tmp_path / "e2.tdms"
     seq2 = drv.seq()
     drv.eng.request_convert(ConvertRequest(seq2, str(out2), "tdms", ranges=None))
